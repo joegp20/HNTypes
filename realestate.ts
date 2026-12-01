@@ -27,8 +27,9 @@
  * mortgage_remaining, adjusted_cost_basis, tax_filing_status, seller_id, seller_context, agent_notes.
  *
  * Changes
- *   1.1.0  CCP_CONTENT_BLOCKS.background_layer ("under" | "over") → TeamTemplate.bodyLayer;
- *          TeamTemplateOptions.defaultBodyLayer. Requires pdfReport 1.2.0.
+ *   1.1.1  Body layer read from CCP_CONTENT_BLOCKS.background_layer OR .type ("under" | "over");
+ *          blocks selected with * so a missing column can never break the template lookup.
+ *   1.1.0  TeamTemplate.bodyLayer; TeamTemplateOptions.defaultBodyLayer. Requires pdfReport 1.2.0.
  */
 
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
@@ -39,7 +40,7 @@ import {
   refFromBucketLocation, type Seg, type Severity, severityColor, sizeToFit, type StorageRef, usd, wrapText,
 } from "./pdfReport.ts";
 
-export const REALESTATE_VERSION = "1.1.0";
+export const REALESTATE_VERSION = "1.1.1";
 
 // ---- small helpers -----------------------------------------------------------------
 // deno-lint-ignore no-explicit-any
@@ -290,8 +291,8 @@ export async function loadPropertyPhoto(
 //   → CCP_CONTENT_BLOCKS (url_signed_background not null; name matched case/space/punctuation-insensitively)
 //   Template = newest CCP that has the cover block; the body comes from the SAME CCP (never mixed).
 //   If no CCP has the cover, the body comes from the newest CCP that has one.
-//   CCP_CONTENT_BLOCKS.background_layer ("under" | "over") sets how the BODY is drawn
-//   (NULL → defaultBodyLayer). Covers are always drawn under their text.
+//   Body layer: CCP_CONTENT_BLOCKS.background_layer, else .type, when "under" | "over"
+//   (anything else, e.g. "static" or NULL → defaultBodyLayer). Covers are always drawn under their text.
 //   Fallbacks: default artwork paths → plain cover / no body.
 // =====================================================================================
 export interface TeamTemplateOptions {
@@ -307,7 +308,7 @@ export interface TeamTemplateOptions {
   assetBucket: string;
   defaultCoverPath?: string | null;
   defaultBodyPath?: string | null;
-  /** Body layer when the block's background_layer is NULL (and for default artwork). Default "under". */
+  /** Body layer when the block has no "under"/"over" value (and for default artwork). Default "under". */
   defaultBodyLayer?: BackgroundLayer;
   /** Restrict to a CCP.type. null/undefined = any. */
   ccpType?: string | null;
@@ -316,7 +317,7 @@ export interface TeamTemplateOptions {
 export interface TeamTemplate {
   cover: Asset | null;
   body: Asset | null;
-  /** How the body is drawn: block's background_layer, else defaultBodyLayer. */
+  /** How the body is drawn: the block's layer, else defaultBodyLayer. */
   bodyLayer: BackgroundLayer;
   /** For logs/responses: "team:bucket/path (ccp 1, block 7)", "default:…", "plain", "none", "off". */
   coverSource: string;
@@ -324,6 +325,10 @@ export interface TeamTemplate {
 }
 
 interface TemplateBlock { ref: StorageRef; ccpId: number; blockId: number; layer: BackgroundLayer | null }
+
+/** Block layer: dedicated column first (if it exists), then the type column. */
+const blockLayer = (b: Row): BackgroundLayer | null =>
+  parseBackgroundLayer(b?.background_layer) ?? parseBackgroundLayer(b?.type);
 
 async function findTeamBlocks(
   sb: SupabaseClient, teamId: number, o: TeamTemplateOptions,
@@ -338,9 +343,10 @@ async function findTeamBlocks(
   const ccpIds = ((ccps as Row[]) ?? []).map((c) => Number(c.id));
   if (!ccpIds.length) return { cover: null, body: null };
 
+  // select * : tolerant of optional columns (background_layer may or may not exist)
   const { data: blocks, error: bErr } = await sb
     .from("CCP_CONTENT_BLOCKS")
-    .select("id, ccp_id, number, name, url_signed_background, background_layer")
+    .select("*")
     .in("ccp_id", ccpIds)
     .not("url_signed_background", "is", null);
   if (bErr) throw bErr;
@@ -354,7 +360,7 @@ async function findTeamBlocks(
       .sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || a.id - b.id);
     for (const b of candidates) {
       const ref = parseStorageUrl(String(b.url_signed_background ?? ""), o.assetBucket);
-      if (ref) return { ref, ccpId, blockId: Number(b.id), layer: parseBackgroundLayer(b.background_layer) };
+      if (ref) return { ref, ccpId, blockId: Number(b.id), layer: blockLayer(b) };
       console.warn(`CCP block ${b.id}: could not parse url_signed_background`);
     }
     return null;

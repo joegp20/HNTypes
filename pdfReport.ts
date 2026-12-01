@@ -16,10 +16,10 @@
  *   §2  Format       usd, fmtDate, fmtDateTime, signedPct, fmtDays
  *   §3  Draw         fonts, sanitize/fit/wrap/align, shapes, stars, links, radar
  *   §4  Rich text    Seg, wrapRich, drawSegs
- *   §5  Chrome       BAND_H, BOTTOM, CONTENT_TOP, PAGE_AVAIL, drawBand, addRunningPage, drawFooters
+ *   §5  Chrome       BAND_H, BOTTOM, CONTENT_TOP, PAGE_AVAIL, drawBand, addRunningPage (+background), drawFooters
  *   §6  JSON doc     createJsonDoc, humanize, Block types
  *   §7  Flow         Flow pagination engine, NORMAL/COMPACT, severityColor
- *   §8  Cover        drawCover, drawPageBackground, fillTemplate
+ *   §8  Cover        drawCover, page backgrounds (embedPageBackground, drawEmbeddedBackground, drawPageBackground), fillTemplate
  *   §9  Assets       sniffAsset/sniffImage, loadAsset (cached), downloadImage, fetchImage, embedImage
  *   §10 Storage      parseStorageUrl, refFromBucketLocation, storeAndSign
  *   §11 HTTP         checkSecret, readParams, parseOutputOptions, serviceClient, respondWithPdf, slug, fileStamp
@@ -28,23 +28,27 @@
  *   - Standard fonts (Helvetica) → WinAnsi only: all text goes through sanitize().
  *   - Coordinates are pdf-lib points (origin bottom-left). drawRoundedRect/drawStars take the TOP edge.
  *   - Date-only values format in UTC; timestamps in a display time zone (default America/New_York).
+ *
+ * Changes
+ *   1.1.0  Page backgrounds embedded once and reused: embedPageBackground, drawEmbeddedBackground,
+ *          addRunningPage({ background, backgroundOpacity }), drawImageCover(…, opacity).
  */
 
 import {
-  clip, type Color, endPath, PDFDocument, type PDFFont, type PDFImage, type PDFPage,
+  clip, type Color, endPath, PDFDocument, type PDFEmbeddedPage, type PDFFont, type PDFImage, type PDFPage,
   type PDFPageDrawSVGOptions, PDFString, popGraphicsState, pushGraphicsState, rectangle,
   type RGB, rgb, StandardFonts,
 } from "npm:pdf-lib@1.17.1";
 import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { safeUrlFetch, streamToBuffer, ultrasafeBase64Encode } from "./pdfUtils.ts";
 
-export const PDF_REPORT_VERSION = "1.0.0";
+export const PDF_REPORT_VERSION = "1.1.0";
 
 // =====================================================================================
 // §0 Re-exports — callers import pdf-lib from here (single pdf-lib instance/types)
 // =====================================================================================
 export { PDFDocument, rgb, StandardFonts };
-export type { Color, PDFFont, PDFImage, PDFPage, RGB };
+export type { Color, PDFEmbeddedPage, PDFFont, PDFImage, PDFPage, RGB };
 
 // =====================================================================================
 // §1 Theme — page geometry and palette
@@ -208,12 +212,20 @@ export function drawRoundedRect(
   page.drawSvgPath(roundedRectPath(w, h, r), { x, y: yTop, ...opts });
 }
 
-/** "object-fit: cover" – scale to fill the box, center, and clip the overflow. y = bottom edge. */
-export function drawImageCover(page: PDFPage, img: PDFImage, x: number, y: number, w: number, h: number) {
+/**
+ * "object-fit: cover" – scale to fill the box, center, and clip the overflow. y = bottom edge.
+ * opacity (0..1) is optional; omit for fully opaque.
+ */
+export function drawImageCover(
+  page: PDFPage, img: PDFImage, x: number, y: number, w: number, h: number, opacity?: number,
+) {
   const s = Math.max(w / img.width, h / img.height);
   const dw = img.width * s, dh = img.height * s;
   page.pushOperators(pushGraphicsState(), rectangle(x, y, w, h), clip(), endPath());
-  page.drawImage(img, { x: x + (w - dw) / 2, y: y + (h - dh) / 2, width: dw, height: dh });
+  page.drawImage(img, {
+    x: x + (w - dw) / 2, y: y + (h - dh) / 2, width: dw, height: dh,
+    ...(opacity != null && opacity < 1 ? { opacity: Math.max(0, opacity) } : {}),
+  });
   page.pushOperators(popGraphicsState());
 }
 
@@ -407,11 +419,19 @@ export function drawBand(page: PDFPage, fonts: Fonts, left: string, right: strin
   });
 }
 
-/** Adds an interior page with the band; returns the page and the first usable y. */
+export interface RunningPageOptions {
+  /** Full-bleed artwork drawn first, under the band. Embed once per document with embedPageBackground(). */
+  background?: PageBackground | null;
+  /** 0..1 (default 1 = as designed). Lower values fade busy artwork behind text. */
+  backgroundOpacity?: number;
+}
+
+/** Adds an interior page (optional background, then the band); returns the page and the first usable y. */
 export function addRunningPage(
-  doc: PDFDocument, fonts: Fonts, left: string, right: string,
+  doc: PDFDocument, fonts: Fonts, left: string, right: string, o: RunningPageOptions = {},
 ): { page: PDFPage; y: number } {
   const page = doc.addPage([PAGE.w, PAGE.h]);
+  if (o.background) drawEmbeddedBackground(page, o.background, { opacity: o.backgroundOpacity });
   drawBand(page, fonts, left, right);
   return { page, y: CONTENT_TOP };
 }
@@ -854,9 +874,52 @@ export class Flow {
 }
 
 // =====================================================================================
-// §8 Cover — full-bleed background (PNG/JPG/1-page PDF) or plain branded cover,
-//            then token-filled title blocks centered in a text box (auto-shrinks to fit)
+// §8 Cover & page backgrounds
+//   Backgrounds: embedPageBackground (once per document) + drawEmbeddedBackground (any number of pages).
+//   Cover: full-bleed background (PNG/JPG/1-page PDF) or plain branded cover,
+//          then token-filled title blocks centered in a text box (auto-shrinks to fit).
 // =====================================================================================
+/** Background artwork embedded once per document; draw it on any number of pages. */
+export type PageBackground =
+  | { kind: "image"; image: PDFImage }
+  | { kind: "page"; page: PDFEmbeddedPage };
+
+/** Embeds an asset (PNG, JPG, or a PDF's first page) for reuse. null (never throws) if it can't be embedded. */
+export async function embedPageBackground(doc: PDFDocument, bg: Asset): Promise<PageBackground | null> {
+  try {
+    if (bg.kind === "pdf") {
+      const [tpl] = await doc.embedPdf(bg.bytes, [0]);
+      return { kind: "page", page: tpl };
+    }
+    const image = bg.kind === "jpg" ? await doc.embedJpg(bg.bytes) : await doc.embedPng(bg.bytes);
+    return { kind: "image", image };
+  } catch (e) {
+    console.warn("Background could not be embedded; using plain page:", e);
+    return null;
+  }
+}
+
+/** Draws an embedded background full-bleed (images are cropped like CSS "cover"). opacity 0..1, default 1. */
+export function drawEmbeddedBackground(page: PDFPage, bg: PageBackground, o: { opacity?: number } = {}) {
+  const opacity = o.opacity != null && o.opacity < 1 ? Math.max(0, o.opacity) : undefined;
+  if (bg.kind === "page") {
+    page.drawPage(bg.page, {
+      x: 0, y: 0, width: PAGE.w, height: PAGE.h,
+      ...(opacity != null ? { opacity } : {}),
+    });
+  } else {
+    drawImageCover(page, bg.image, 0, 0, PAGE.w, PAGE.h, opacity);
+  }
+}
+
+/** Embeds and draws an asset full-bleed on one page (the cover). false if it can't be embedded. */
+export async function drawPageBackground(doc: PDFDocument, page: PDFPage, bg: Asset): Promise<boolean> {
+  const embedded = await embedPageBackground(doc, bg);
+  if (!embedded) return false;
+  drawEmbeddedBackground(page, embedded);
+  return true;
+}
+
 export type CoverStyle = "title" | "label" | "value" | "sub" | "small";
 export interface CoverBlock { text: string; style: CoverStyle }
 export type CoverTextColor = "ink" | "white" | "brand" | "brandDark";
@@ -915,23 +978,6 @@ function coverLayout(
     });
   });
   return { lines, height };
-}
-
-/** Draws an asset full-bleed on the page (PDF: its first page). false if it can't be embedded. */
-export async function drawPageBackground(doc: PDFDocument, page: PDFPage, bg: Asset): Promise<boolean> {
-  try {
-    if (bg.kind === "pdf") {
-      const [tpl] = await doc.embedPdf(bg.bytes, [0]);
-      page.drawPage(tpl, { x: 0, y: 0, width: PAGE.w, height: PAGE.h });
-    } else {
-      const img = bg.kind === "jpg" ? await doc.embedJpg(bg.bytes) : await doc.embedPng(bg.bytes);
-      drawImageCover(page, img, 0, 0, PAGE.w, PAGE.h); // full-bleed, cropped if aspect differs
-    }
-    return true;
-  } catch (e) {
-    console.warn("Background could not be embedded; using plain page:", e);
-    return false;
-  }
 }
 
 function drawPlainCoverBackground(page: PDFPage, fonts: Fonts, title: string) {

@@ -14,7 +14,7 @@
  * Sections
  *   §1 Errors & sale window   ReportError, SaleWindow, loadActiveSaleWindow, isInWindow
  *   §2 Property               PropertyModel / SellerPropertyModel, explicit columns, loadListedProperty, loadPropertyPhoto
- *   §3 Branding               loadTeamTemplate – cover + body backgrounds from the team's CCP template
+ *   §3 Branding               loadTeamTemplate – cover + body backgrounds (and body layer) from the team's CCP template
  *   §4 Sections               propertyCardLines, drawPropertyCard, drawTermsGrid, drawChecklist
  *   §5 Contract analysis      parseContractAnalysis, findingCountLine, drawContractAnalysis
  *
@@ -25,17 +25,21 @@
  * Privacy by construction (§2): explicit column lists. Seller-private columns (owners, goal price,
  * assessed value, listing agreement) are fetched only with { seller: true }. Never selected:
  * mortgage_remaining, adjusted_cost_basis, tax_filing_status, seller_id, seller_context, agent_notes.
+ *
+ * Changes
+ *   1.1.0  CCP_CONTENT_BLOCKS.background_layer ("under" | "over") → TeamTemplate.bodyLayer;
+ *          TeamTemplateOptions.defaultBodyLayer. Requires pdfReport 1.2.0.
  */
 
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import {
-  type Asset, C, type CardBlock, COMPACT, CONTENT_W, drawAligned, drawImageCover, drawRoundedRect, embedImage,
-  fetchImage, type Field, type Flow, type Fonts, downloadImage, type ImageAsset, loadAsset, PAGE, parseStorageUrl,
-  type PDFDocument, type PDFFont, type PDFPage, refFromBucketLocation, type Seg, type Severity, severityColor,
-  sizeToFit, type StorageRef, usd, wrapText,
+  type Asset, type BackgroundLayer, C, type CardBlock, COMPACT, CONTENT_W, downloadImage, drawAligned,
+  drawImageCover, drawRoundedRect, embedImage, fetchImage, type Field, type Flow, type Fonts, type ImageAsset,
+  loadAsset, PAGE, parseBackgroundLayer, parseStorageUrl, type PDFDocument, type PDFFont, type PDFPage,
+  refFromBucketLocation, type Seg, type Severity, severityColor, sizeToFit, type StorageRef, usd, wrapText,
 } from "./pdfReport.ts";
 
-export const REALESTATE_VERSION = "1.0.0";
+export const REALESTATE_VERSION = "1.1.0";
 
 // ---- small helpers -----------------------------------------------------------------
 // deno-lint-ignore no-explicit-any
@@ -286,6 +290,8 @@ export async function loadPropertyPhoto(
 //   → CCP_CONTENT_BLOCKS (url_signed_background not null; name matched case/space/punctuation-insensitively)
 //   Template = newest CCP that has the cover block; the body comes from the SAME CCP (never mixed).
 //   If no CCP has the cover, the body comes from the newest CCP that has one.
+//   CCP_CONTENT_BLOCKS.background_layer ("under" | "over") sets how the BODY is drawn
+//   (NULL → defaultBodyLayer). Covers are always drawn under their text.
 //   Fallbacks: default artwork paths → plain cover / no body.
 // =====================================================================================
 export interface TeamTemplateOptions {
@@ -301,6 +307,8 @@ export interface TeamTemplateOptions {
   assetBucket: string;
   defaultCoverPath?: string | null;
   defaultBodyPath?: string | null;
+  /** Body layer when the block's background_layer is NULL (and for default artwork). Default "under". */
+  defaultBodyLayer?: BackgroundLayer;
   /** Restrict to a CCP.type. null/undefined = any. */
   ccpType?: string | null;
 }
@@ -308,12 +316,14 @@ export interface TeamTemplateOptions {
 export interface TeamTemplate {
   cover: Asset | null;
   body: Asset | null;
+  /** How the body is drawn: block's background_layer, else defaultBodyLayer. */
+  bodyLayer: BackgroundLayer;
   /** For logs/responses: "team:bucket/path (ccp 1, block 7)", "default:…", "plain", "none", "off". */
   coverSource: string;
   bodySource: string;
 }
 
-interface TemplateBlock { ref: StorageRef; ccpId: number; blockId: number }
+interface TemplateBlock { ref: StorageRef; ccpId: number; blockId: number; layer: BackgroundLayer | null }
 
 async function findTeamBlocks(
   sb: SupabaseClient, teamId: number, o: TeamTemplateOptions,
@@ -330,7 +340,7 @@ async function findTeamBlocks(
 
   const { data: blocks, error: bErr } = await sb
     .from("CCP_CONTENT_BLOCKS")
-    .select("id, ccp_id, number, name, url_signed_background")
+    .select("id, ccp_id, number, name, url_signed_background, background_layer")
     .in("ccp_id", ccpIds)
     .not("url_signed_background", "is", null);
   if (bErr) throw bErr;
@@ -344,7 +354,7 @@ async function findTeamBlocks(
       .sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || a.id - b.id);
     for (const b of candidates) {
       const ref = parseStorageUrl(String(b.url_signed_background ?? ""), o.assetBucket);
-      if (ref) return { ref, ccpId, blockId: Number(b.id) };
+      if (ref) return { ref, ccpId, blockId: Number(b.id), layer: parseBackgroundLayer(b.background_layer) };
       console.warn(`CCP block ${b.id}: could not parse url_signed_background`);
     }
     return null;
@@ -363,12 +373,13 @@ async function findTeamBlocks(
 
 const describeTeam = (b: TemplateBlock) => `team:${b.ref.bucket}/${b.ref.path} (ccp ${b.ccpId}, block ${b.blockId})`;
 
-/** Cover + body backgrounds for a team, with fallbacks. Never throws. */
+/** Cover + body backgrounds (and the body layer) for a team, with fallbacks. Never throws. */
 export async function loadTeamTemplate(
   sb: SupabaseClient, teamId: number | null, o: TeamTemplateOptions,
 ): Promise<TeamTemplate> {
   const coverOn = o.coverEnabled ?? true;
   const bodyOn = !!o.bodyName || !!o.defaultBodyPath;
+  const defaultLayer: BackgroundLayer = o.defaultBodyLayer ?? "under";
 
   let team: { cover: TemplateBlock | null; body: TemplateBlock | null } = { cover: null, body: null };
   if ((o.teamLookup ?? true) && teamId != null && (o.coverName || o.bodyName)) {
@@ -381,27 +392,28 @@ export async function loadTeamTemplate(
 
   const resolve = async (
     kind: "cover" | "body", on: boolean, block: TemplateBlock | null, name: string | null, defaultPath?: string | null,
-  ): Promise<{ asset: Asset | null; source: string }> => {
-    if (!on) return { asset: null, source: "off" };
+  ): Promise<{ asset: Asset | null; source: string; fromTeam: boolean }> => {
+    if (!on) return { asset: null, source: "off", fromTeam: false };
     if (block) {
       const asset = await loadAsset(sb, block.ref.bucket, block.ref.path);
-      if (asset) return { asset, source: describeTeam(block) };
+      if (asset) return { asset, source: describeTeam(block), fromTeam: true };
       console.warn(`team ${teamId}: ${kind} ${block.ref.bucket}/${block.ref.path} could not be loaded`);
     } else if (teamId != null && name) {
       console.log(`team ${teamId}: no "${name}" background in CCP`);
     }
     if (defaultPath) {
       const asset = await loadAsset(sb, o.assetBucket, defaultPath);
-      if (asset) return { asset, source: `default:${o.assetBucket}/${defaultPath}` };
+      if (asset) return { asset, source: `default:${o.assetBucket}/${defaultPath}`, fromTeam: false };
     }
-    return { asset: null, source: kind === "cover" ? "plain" : "none" };
+    return { asset: null, source: kind === "cover" ? "plain" : "none", fromTeam: false };
   };
 
   const [c, b] = await Promise.all([
     resolve("cover", coverOn, team.cover, o.coverName, o.defaultCoverPath),
     resolve("body", bodyOn, team.body, o.bodyName, o.defaultBodyPath),
   ]);
-  return { cover: c.asset, body: b.asset, coverSource: c.source, bodySource: b.source };
+  const bodyLayer = (b.fromTeam ? team.body?.layer : null) ?? defaultLayer;
+  return { cover: c.asset, body: b.asset, bodyLayer, coverSource: c.source, bodySource: b.source };
 }
 
 // =====================================================================================

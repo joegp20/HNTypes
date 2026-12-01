@@ -19,7 +19,8 @@
  *   §5  Chrome       BAND_H, BOTTOM, CONTENT_TOP, PAGE_AVAIL, drawBand, addRunningPage (+background), drawFooters
  *   §6  JSON doc     createJsonDoc, humanize, Block types
  *   §7  Flow         Flow pagination engine, NORMAL/COMPACT, severityColor
- *   §8  Cover        drawCover, page backgrounds (embedPageBackground, drawEmbeddedBackground, drawPageBackground), fillTemplate
+ *   §8  Cover        drawCover, page backgrounds (embedPageBackground, drawEmbeddedBackground, drawOverlay,
+ *                    drawPageBackground), fillTemplate
  *   §9  Assets       sniffAsset/sniffImage, loadAsset (cached), downloadImage, fetchImage, embedImage
  *   §10 Storage      parseStorageUrl, refFromBucketLocation, storeAndSign
  *   §11 HTTP         checkSecret, readParams, parseOutputOptions, serviceClient, respondWithPdf, slug, fileStamp
@@ -30,24 +31,26 @@
  *   - Date-only values format in UTC; timestamps in a display time zone (default America/New_York).
  *
  * Changes
+ *   1.2.0  Watermark overlays: drawOverlay (final pass, Multiply blend), BackgroundLayer type,
+ *          drawEmbeddedBackground/drawImageCover take { opacity, blendMode }, BlendMode re-export.
  *   1.1.0  Page backgrounds embedded once and reused: embedPageBackground, drawEmbeddedBackground,
- *          addRunningPage({ background, backgroundOpacity }), drawImageCover(…, opacity).
+ *          addRunningPage({ background, backgroundOpacity }).
  */
 
 import {
-  clip, type Color, endPath, PDFDocument, type PDFEmbeddedPage, type PDFFont, type PDFImage, type PDFPage,
-  type PDFPageDrawSVGOptions, PDFString, popGraphicsState, pushGraphicsState, rectangle,
+  BlendMode, clip, type Color, endPath, PDFDocument, type PDFEmbeddedPage, type PDFFont, type PDFImage,
+  type PDFPage, type PDFPageDrawSVGOptions, PDFString, popGraphicsState, pushGraphicsState, rectangle,
   type RGB, rgb, StandardFonts,
 } from "npm:pdf-lib@1.17.1";
 import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { safeUrlFetch, streamToBuffer, ultrasafeBase64Encode } from "./pdfUtils.ts";
 
-export const PDF_REPORT_VERSION = "1.1.0";
+export const PDF_REPORT_VERSION = "1.2.0";
 
 // =====================================================================================
 // §0 Re-exports — callers import pdf-lib from here (single pdf-lib instance/types)
 // =====================================================================================
-export { PDFDocument, rgb, StandardFonts };
+export { BlendMode, PDFDocument, rgb, StandardFonts };
 export type { Color, PDFEmbeddedPage, PDFFont, PDFImage, PDFPage, RGB };
 
 // =====================================================================================
@@ -212,19 +215,32 @@ export function drawRoundedRect(
   page.drawSvgPath(roundedRectPath(w, h, r), { x, y: yTop, ...opts });
 }
 
-/**
- * "object-fit: cover" – scale to fill the box, center, and clip the overflow. y = bottom edge.
- * opacity (0..1) is optional; omit for fully opaque.
- */
+/** Optional transparency/blending for images and embedded pages. */
+export interface DrawStyle {
+  /** 0..1; omit (or 1) for fully opaque. */
+  opacity?: number;
+  /** e.g. BlendMode.Multiply for watermarks (white areas leave content unchanged). */
+  blendMode?: BlendMode;
+}
+
+/** Only the options pdf-lib needs (keeps the default content stream unchanged when not used). */
+function styleOptions(s: DrawStyle): { opacity?: number; blendMode?: BlendMode } {
+  return {
+    ...(s.opacity != null && s.opacity < 1 ? { opacity: Math.max(0, s.opacity) } : {}),
+    ...(s.blendMode && s.blendMode !== BlendMode.Normal ? { blendMode: s.blendMode } : {}),
+  };
+}
+
+/** "object-fit: cover" – scale to fill the box, center, and clip the overflow. y = bottom edge. */
 export function drawImageCover(
-  page: PDFPage, img: PDFImage, x: number, y: number, w: number, h: number, opacity?: number,
+  page: PDFPage, img: PDFImage, x: number, y: number, w: number, h: number, style: DrawStyle = {},
 ) {
   const s = Math.max(w / img.width, h / img.height);
   const dw = img.width * s, dh = img.height * s;
   page.pushOperators(pushGraphicsState(), rectangle(x, y, w, h), clip(), endPath());
   page.drawImage(img, {
     x: x + (w - dw) / 2, y: y + (h - dh) / 2, width: dw, height: dh,
-    ...(opacity != null && opacity < 1 ? { opacity: Math.max(0, opacity) } : {}),
+    ...styleOptions(style),
   });
   page.pushOperators(popGraphicsState());
 }
@@ -876,6 +892,8 @@ export class Flow {
 // =====================================================================================
 // §8 Cover & page backgrounds
 //   Backgrounds: embedPageBackground (once per document) + drawEmbeddedBackground (any number of pages).
+//   Layers: "under" = drawn first on each page (designed art; solid panels cover it);
+//           "over"  = drawOverlay() final pass on top of everything (watermarks; Multiply blend).
 //   Cover: full-bleed background (PNG/JPG/1-page PDF) or plain branded cover,
 //          then token-filled title blocks centered in a text box (auto-shrinks to fit).
 // =====================================================================================
@@ -883,6 +901,15 @@ export class Flow {
 export type PageBackground =
   | { kind: "image"; image: PDFImage }
   | { kind: "page"; page: PDFEmbeddedPage };
+
+/** under = behind content (designed page art); over = on top of content (watermark). */
+export type BackgroundLayer = "under" | "over";
+
+/** "over" / "UNDER " → BackgroundLayer; anything else → null. */
+export function parseBackgroundLayer(v: unknown): BackgroundLayer | null {
+  const s = String(v ?? "").trim().toLowerCase();
+  return s === "over" || s === "under" ? s : null;
+}
 
 /** Embeds an asset (PNG, JPG, or a PDF's first page) for reuse. null (never throws) if it can't be embedded. */
 export async function embedPageBackground(doc: PDFDocument, bg: Asset): Promise<PageBackground | null> {
@@ -899,17 +926,28 @@ export async function embedPageBackground(doc: PDFDocument, bg: Asset): Promise<
   }
 }
 
-/** Draws an embedded background full-bleed (images are cropped like CSS "cover"). opacity 0..1, default 1. */
-export function drawEmbeddedBackground(page: PDFPage, bg: PageBackground, o: { opacity?: number } = {}) {
-  const opacity = o.opacity != null && o.opacity < 1 ? Math.max(0, o.opacity) : undefined;
+/** Draws an embedded background full-bleed (images are cropped like CSS "cover"). */
+export function drawEmbeddedBackground(page: PDFPage, bg: PageBackground, style: DrawStyle = {}) {
   if (bg.kind === "page") {
-    page.drawPage(bg.page, {
-      x: 0, y: 0, width: PAGE.w, height: PAGE.h,
-      ...(opacity != null ? { opacity } : {}),
-    });
+    page.drawPage(bg.page, { x: 0, y: 0, width: PAGE.w, height: PAGE.h, ...styleOptions(style) });
   } else {
-    drawImageCover(page, bg.image, 0, 0, PAGE.w, PAGE.h, opacity);
+    drawImageCover(page, bg.image, 0, 0, PAGE.w, PAGE.h, style);
   }
+}
+
+export interface OverlayOptions {
+  /** 0..1, default 0.2. */
+  opacity?: number;
+  /** Default Multiply: white areas of the art leave the page unchanged (no transparent PNG needed). */
+  blendMode?: BlendMode;
+  /** Leading pages to skip (e.g. 1 for the cover). */
+  skipLeading?: number;
+}
+
+/** Final pass: draws a watermark on top of every page (after all content). Call before or after footers. */
+export function drawOverlay(doc: PDFDocument, bg: PageBackground, o: OverlayOptions = {}) {
+  const style: DrawStyle = { opacity: o.opacity ?? 0.2, blendMode: o.blendMode ?? BlendMode.Multiply };
+  for (const page of doc.getPages().slice(o.skipLeading ?? 0)) drawEmbeddedBackground(page, bg, style);
 }
 
 /** Embeds and draws an asset full-bleed on one page (the cover). false if it can't be embedded. */

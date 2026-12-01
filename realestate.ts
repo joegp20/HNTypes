@@ -3,7 +3,7 @@
  *
  * Sits on top of pdfReport.ts (generic rendering). Unlike pdfReport, this file knows the HN schema:
  * PROPERTY_FOR_SALE, PROPERTY_SALE_HNWINDOWS, PROPERTY_PICTURE_FILES, CCP, CCP_CONTENT_BLOCKS and the
- * OFFERS.analysis jsonb shape. Keep the HNTypes repo PRIVATE.
+ * OFFERS.analysis / OFFERS.buyer_asks jsonb shapes. Keep the HNTypes repo PRIVATE.
  *
  * Usage (function deno.json):
  *   "pdfReport":  "https://raw.githubusercontent.com/joegp20/HNTypes/main/pdfReport.ts"
@@ -17,6 +17,8 @@
  *   §3 Branding               loadTeamTemplate – cover + body backgrounds (and body layer) from the team's CCP template
  *   §4 Sections               propertyCardLines, drawPropertyCard, drawTermsGrid, drawChecklist
  *   §5 Contract analysis      parseContractAnalysis, findingCountLine, drawContractAnalysis
+ *   §6 Offer asks             splitBuyerAsks (OFFERS.buyer_asks → contingencies + buyer asks, full text)
+ *   §7 Request helpers        readReportFor
  *
  * Visibility rule (§1): a property is reportable only while it has an ACTIVE sale window
  * (PROPERTY_SALE_HNWINDOWS.is_active, at most one per property). Artifacts belong to the current
@@ -27,6 +29,7 @@
  * mortgage_remaining, adjusted_cost_basis, tax_filing_status, seller_id, seller_context, agent_notes.
  *
  * Changes
+ *   1.2.0  §6 splitBuyerAsks, §7 readReportFor (shared by both reports).
  *   1.1.1  Body layer read from CCP_CONTENT_BLOCKS.background_layer OR .type ("under" | "over");
  *          blocks selected with * so a missing column can never break the template lookup.
  *   1.1.0  TeamTemplate.bodyLayer; TeamTemplateOptions.defaultBodyLayer. Requires pdfReport 1.2.0.
@@ -34,13 +37,14 @@
 
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import {
-  type Asset, type BackgroundLayer, C, type CardBlock, COMPACT, CONTENT_W, downloadImage, drawAligned,
-  drawImageCover, drawRoundedRect, embedImage, fetchImage, type Field, type Flow, type Fonts, type ImageAsset,
-  loadAsset, PAGE, parseBackgroundLayer, parseStorageUrl, type PDFDocument, type PDFFont, type PDFPage,
-  refFromBucketLocation, type Seg, type Severity, severityColor, sizeToFit, type StorageRef, usd, wrapText,
+  type Asset, type BackgroundLayer, C, type CardBlock, COMPACT, CONTENT_W, createJsonDoc, downloadImage,
+  drawAligned, drawImageCover, drawRoundedRect, embedImage, errorResponse, fetchImage, type Field, type Flow,
+  type Fonts, humanize, type ImageAsset, loadAsset, PAGE, parseBackgroundLayer, parseStorageUrl, type PDFDocument,
+  type PDFFont, type PDFPage, refFromBucketLocation, type RequestParams, type Seg, type Severity, severityColor,
+  sizeToFit, type StorageRef, usd, wrapText,
 } from "./pdfReport.ts";
 
-export const REALESTATE_VERSION = "1.1.1";
+export const REALESTATE_VERSION = "1.2.0";
 
 // ---- small helpers -----------------------------------------------------------------
 // deno-lint-ignore no-explicit-any
@@ -851,4 +855,115 @@ export function drawContractAnalysis(f: Flow, raw: unknown, o: ContractAnalysisO
     f.muted(`${n} finding${n === 1 ? "" : "s"} marked Ignore ${n === 1 ? "is" : "are"} not shown.`, 7.5);
   }
   return a;
+}
+
+// =====================================================================================
+// §6 Offer asks — OFFERS.buyer_asks → contingencies + buyer asks, FULL text (never shortened)
+//   Known shape: { "contingencies": [string…], "non_contingencies": [string…] }
+//   Older shapes (array, { "Solar Panel": true }, objects) are treated entirely as buyer asks.
+// =====================================================================================
+export interface BuyerAsks {
+  /** buyer_asks.contingencies */
+  contingencies: string[];
+  /** buyer_asks.non_contingencies ("Buyer Asks" in the UI) */
+  buyerAsks: string[];
+}
+
+const LIST_LABEL_KEYS = ["name", "label", "title", "item", "ask", "contingency", "description", "text"];
+const CONTINGENCY_KEYS = ["contingencies"];
+const NON_CONTINGENCY_KEYS = ["noncontingencies", "buyerasks", "asks", "otherasks"];
+
+const collapse = (s: string) => s.replace(/\s+/g, " ").trim();
+
+/** Splits OFFERS.buyer_asks; every item keeps all of its text. hiddenKeys: metadata keys to drop from object items. */
+export function splitBuyerAsks(raw: unknown, o: { hiddenKeys?: string[] } = {}): BuyerAsks {
+  const jd = createJsonDoc({ hiddenKeys: o.hiddenKeys ?? [] });
+
+  const objectItemText = (obj: Record<string, unknown>): string | null => {
+    if (jd.isIgnored(obj)) return null;
+    const keys = Object.keys(obj).filter((k) => !jd.isHiddenKey(k));
+    const lk = keys.find((k) => LIST_LABEL_KEYS.includes(nk(k)) && typeof obj[k] === "string" && collapse(obj[k] as string));
+    const label = lk ? collapse(obj[lk] as string) : null;
+
+    const parts: string[] = [];
+    for (const k of keys) {
+      if (k === lk) continue;
+      const x = obj[k];
+      let t: string | null = null;
+      if (typeof x === "string") t = collapse(x) || null;
+      else if (typeof x === "number" && Number.isFinite(x)) t = String(x);
+      else if (typeof x === "boolean") t = x ? "Yes" : "No";
+      else if (x != null && typeof x === "object") t = toFullList(x).join("; ") || null;
+      if (t) parts.push(`${humanize(k)}: ${t}`);
+    }
+    if (label && parts.length) return `${label} (${parts.join("; ")})`;
+    return label ?? (parts.length ? parts.join("; ") : null);
+  };
+
+  const toFullList = (input: unknown): string[] => {
+    const v = parseMaybeJson(input);
+    if (v == null) return [];
+    if (typeof v === "string") { const s = collapse(v); return s ? [s] : []; }
+    if (typeof v === "number") return Number.isFinite(v) ? [String(v)] : [];
+    if (typeof v === "boolean") return [];
+    if (Array.isArray(v)) {
+      return v.flatMap((x) => {
+        if (isObj(x)) { const t = objectItemText(x); return t ? [t] : []; }
+        return toFullList(x);
+      });
+    }
+    if (isObj(v)) {
+      if (jd.isIgnored(v)) return [];
+      if (Object.keys(v).some((k) => LIST_LABEL_KEYS.includes(nk(k)) && typeof v[k] === "string")) {
+        const t = objectItemText(v);
+        return t ? [t] : [];
+      }
+      return Object.entries(v)
+        .filter(([k]) => !jd.isHiddenKey(k))
+        .flatMap(([k, x]) => {
+          if (x === true) return [collapse(k)];
+          if (typeof x === "string" && collapse(x)) return [`${collapse(k)}: ${collapse(x)}`];
+          if (isObj(x) || Array.isArray(x)) {
+            const inner = toFullList(x);
+            return inner.length ? [`${collapse(k)}: ${inner.join("; ")}`] : [];
+          }
+          return [];
+        });
+    }
+    return [];
+  };
+
+  const v = parseMaybeJson(raw);
+  if (v == null) return { contingencies: [], buyerAsks: [] };
+  if (isObj(v)) {
+    const keys = Object.keys(v);
+    const ck = keys.find((k) => CONTINGENCY_KEYS.includes(nk(k)));
+    const ak = keys.find((k) => NON_CONTINGENCY_KEYS.includes(nk(k)));
+    if (ck || ak) {
+      return {
+        contingencies: ck ? toFullList(v[ck]) : [],
+        buyerAsks: ak ? toFullList(v[ak]) : [],
+      };
+    }
+  }
+  return { contingencies: [], buyerAsks: toFullList(v) };
+}
+
+// =====================================================================================
+// §7 Request helpers
+// =====================================================================================
+/**
+ * Optional cover "Prepared For" override from the request ("reportFor" or "ReportFor", body or query).
+ * Returns the trimmed text, null (use the report's default), or a 400 Response.
+ */
+export function readReportFor(params: RequestParams, maxLength = 200): string | null | Response {
+  const raw = params.get("reportFor") ?? params.get("ReportFor");
+  if (raw == null) return null;
+  if (typeof raw !== "string") return errorResponse(400, "reportFor must be a string or null");
+  const v = raw.replace(/\s+/g, " ").trim();
+  if (!v) return null;
+  if (v.length > maxLength) {
+    return errorResponse(400, `reportFor must be at most ${maxLength} characters (got ${v.length})`);
+  }
+  return v;
 }

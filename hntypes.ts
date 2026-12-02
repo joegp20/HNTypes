@@ -465,17 +465,39 @@ export interface ContentBlock {
   tags: Tag[];
 }
 
+/**
+ * A row of the CCP table (Customer Communications Package).
+ *
+ * One table holds two kinds of rows (see CCPType):
+ *   'template' – a team's report design (artwork lives in CCP_CONTENT_BLOCKS).
+ *                property_address, prepared_for, url_signed_package, package_filename and
+ *                package_templateid are NULL.
+ *   'package'  – one generated report (written by the report Edge Functions via realestate §8).
+ *                name and team_id are copied from the template used; package_templateid points to it.
+ *
+ * bigint columns arrive as numbers from supabase-js (ids are far below 2^53).
+ * Timestamps arrive as ISO 8601 strings.
+ */
 export interface CCP {
   id: number;
+  /** Template: its display name. Package: the name of the template it was generated from. */
   name: string;
   type: CCPType;
   team_id: number;
-  property_address: string;
-  prepared_for: string;
-  package_templateid?: number | null;
-  url_signed_package?: string | null;
-  package_filename?: string | null;
-  content_blocks: ContentBlock[];
+  /** Package: one-line address, e.g. "10904 GAINSBOROUGH RD, POTOMAC, MD 20854". Template: null. */
+  property_address: string | null;
+  /** Package: the cover's "Prepared For" text. Template: null. */
+  prepared_for: string | null;
+  /** Package: CCP.id of the template used (null if that template was deleted). Template: null. */
+  package_templateid: number | null;
+  /** Package: long-lived (50-year) signed URL of the stored PDF. Template: null. */
+  url_signed_package: string | null;
+  /** Package: storage object name in the finished-packages bucket. Template: null. */
+  package_filename: string | null;
+  created_at: string;
+  updated_at: string;
+  /** Only present when selected via a join (e.g. select("*, content_blocks:CCP_CONTENT_BLOCKS(*)")). Packages have none. */
+  content_blocks?: ContentBlock[];
 }
 
 /**

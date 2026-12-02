@@ -9,16 +9,18 @@
  *   "pdfReport":  "https://raw.githubusercontent.com/joegp20/HNTypes/main/pdfReport.ts"
  *   "realestate": "https://raw.githubusercontent.com/joegp20/HNTypes/main/realestate.ts"
  *   "@supabase/supabase-js": "jsr:@supabase/supabase-js@2"
- * This file imports ./pdfReport.ts relatively → same commit and the same module instance as "pdfReport".
+ * This file imports ./pdfReport.ts and ./hntypes.ts relatively → same commit, no extra import-map entries.
  *
  * Sections
  *   §1 Errors & sale window   ReportError, SaleWindow, loadActiveSaleWindow, isInWindow
  *   §2 Property               PropertyModel / SellerPropertyModel, explicit columns, loadListedProperty, loadPropertyPhoto
- *   §3 Branding               loadTeamTemplate – cover + body backgrounds (and body layer) from the team's CCP template
+ *   §3 Branding               loadTeamTemplate – cover + body backgrounds (and body layer) from a CCP template
  *   §4 Sections               propertyCardLines, drawPropertyCard, drawTermsGrid, drawChecklist
  *   §5 Contract analysis      parseContractAnalysis, findingCountLine, drawContractAnalysis
  *   §6 Offer asks             splitBuyerAsks (OFFERS.buyer_asks → contingencies + buyer asks, full text)
  *   §7 Request helpers        readReportFor
+ *   §8 CCP packages           readCcpPackageRequest, resolveCcpPackage, publishCcpPackage
+ *                             (every generated report = one CCP row of type 'package')
  *
  * Visibility rule (§1): a property is reportable only while it has an ACTIVE sale window
  * (PROPERTY_SALE_HNWINDOWS.is_active, at most one per property). Artifacts belong to the current
@@ -29,6 +31,10 @@
  * mortgage_remaining, adjusted_cost_basis, tax_filing_status, seller_id, seller_context, agent_notes.
  *
  * Changes
+ *   1.3.0  §8 CCP packages: request params ccpid / package_templateid, validation (template type/team/report
+ *          kind; package type/team/address/subject), store + sign + insert/update CCP + delete superseded PDF.
+ *          Requires column CCP.package_templateid. Imports CCPType from ./hntypes.ts.
+ *          §3 TeamTemplateOptions.ccpId: use exactly one template CCP (no newest-CCP search).
  *   1.2.0  §6 splitBuyerAsks, §7 readReportFor (shared by both reports).
  *   1.1.1  Body layer read from CCP_CONTENT_BLOCKS.background_layer OR .type ("under" | "over");
  *          blocks selected with * so a missing column can never break the template lookup.
@@ -38,13 +44,14 @@
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import {
   type Asset, type BackgroundLayer, C, type CardBlock, COMPACT, CONTENT_W, createJsonDoc, downloadImage,
-  drawAligned, drawImageCover, drawRoundedRect, embedImage, errorResponse, fetchImage, type Field, type Flow,
-  type Fonts, humanize, type ImageAsset, loadAsset, PAGE, parseBackgroundLayer, parseStorageUrl, type PDFDocument,
-  type PDFFont, type PDFPage, refFromBucketLocation, type RequestParams, type Seg, type Severity, severityColor,
-  sizeToFit, type StorageRef, usd, wrapText,
+  drawAligned, drawImageCover, drawRoundedRect, embedImage, errorResponse, fetchImage, type Field,
+  FIFTY_YEARS_SECONDS, type Flow, type Fonts, humanize, type ImageAsset, loadAsset, PAGE, parseBackgroundLayer,
+  parseStorageUrl, type PDFDocument, type PDFFont, type PDFPage, refFromBucketLocation, type RequestParams,
+  type Seg, type Severity, severityColor, sizeToFit, type StorageRef, storeAndSign, usd, wrapText,
 } from "./pdfReport.ts";
+import { CCPType } from "./hntypes.ts";
 
-export const REALESTATE_VERSION = "1.2.0";
+export const REALESTATE_VERSION = "1.3.0";
 
 // ---- small helpers -----------------------------------------------------------------
 // deno-lint-ignore no-explicit-any
@@ -290,11 +297,12 @@ export async function loadPropertyPhoto(
 }
 
 // =====================================================================================
-// §3 Branding — team template (cover + body backgrounds)
-//   property.team_id → CCP (team_id, optional type, newest updated_at first)
-//   → CCP_CONTENT_BLOCKS (url_signed_background not null; name matched case/space/punctuation-insensitively)
-//   Template = newest CCP that has the cover block; the body comes from the SAME CCP (never mixed).
-//   If no CCP has the cover, the body comes from the newest CCP that has one.
+// §3 Branding — template cover + body backgrounds
+//   Exact template (ccpId set, e.g. from §8 resolveCcpPackage): only that CCP's blocks are used.
+//   Otherwise: property.team_id → CCP (team_id, optional type, newest updated_at first);
+//   template = newest CCP that has the cover block; the body comes from the SAME CCP (never mixed);
+//   if no CCP has the cover, the body comes from the newest CCP that has one.
+//   CCP_CONTENT_BLOCKS: url_signed_background not null; names matched case/space/punctuation-insensitively.
 //   Body layer: CCP_CONTENT_BLOCKS.background_layer, else .type, when "under" | "over"
 //   (anything else, e.g. "static" or NULL → defaultBodyLayer). Covers are always drawn under their text.
 //   Fallbacks: default artwork paths → plain cover / no body.
@@ -304,6 +312,8 @@ export interface TeamTemplateOptions {
   coverEnabled?: boolean;
   /** false → skip the CCP lookup, use defaults only. Default true. */
   teamLookup?: boolean;
+  /** Exact template CCP.id. Set → only this CCP's blocks are used (no newest-CCP search; ccpType ignored). */
+  ccpId?: number | null;
   /** CCP_CONTENT_BLOCKS.name of the cover, e.g. "Offer Comparisons Cover". null → no team cover. */
   coverName: string | null;
   /** CCP_CONTENT_BLOCKS.name of the body background, e.g. "Offer Comparisons Body". null → none. */
@@ -314,7 +324,7 @@ export interface TeamTemplateOptions {
   defaultBodyPath?: string | null;
   /** Body layer when the block has no "under"/"over" value (and for default artwork). Default "under". */
   defaultBodyLayer?: BackgroundLayer;
-  /** Restrict to a CCP.type. null/undefined = any. */
+  /** Restrict the newest-CCP search to a CCP.type. null/undefined = any. */
   ccpType?: string | null;
 }
 
@@ -337,14 +347,19 @@ const blockLayer = (b: Row): BackgroundLayer | null =>
 async function findTeamBlocks(
   sb: SupabaseClient, teamId: number, o: TeamTemplateOptions,
 ): Promise<{ cover: TemplateBlock | null; body: TemplateBlock | null }> {
-  let q = sb.from("CCP").select("id, type, updated_at").eq("team_id", teamId);
-  if (o.ccpType) q = q.eq("type", o.ccpType);
-  const { data: ccps, error: cErr } = await q
-    .order("updated_at", { ascending: false })
-    .order("id", { ascending: false });
-  if (cErr) throw cErr;
-
-  const ccpIds = ((ccps as Row[]) ?? []).map((c) => Number(c.id));
+  let ccpIds: number[];
+  if (o.ccpId != null) {
+    // Exact template (validated by the caller, e.g. resolveCcpPackage)
+    ccpIds = [o.ccpId];
+  } else {
+    let q = sb.from("CCP").select("id, type, updated_at").eq("team_id", teamId);
+    if (o.ccpType) q = q.eq("type", o.ccpType);
+    const { data: ccps, error: cErr } = await q
+      .order("updated_at", { ascending: false })
+      .order("id", { ascending: false });
+    if (cErr) throw cErr;
+    ccpIds = ((ccps as Row[]) ?? []).map((c) => Number(c.id));
+  }
   if (!ccpIds.length) return { cover: null, body: null };
 
   // select * : tolerant of optional columns (background_layer may or may not exist)
@@ -383,7 +398,7 @@ async function findTeamBlocks(
 
 const describeTeam = (b: TemplateBlock) => `team:${b.ref.bucket}/${b.ref.path} (ccp ${b.ccpId}, block ${b.blockId})`;
 
-/** Cover + body backgrounds (and the body layer) for a team, with fallbacks. Never throws. */
+/** Cover + body backgrounds (and the body layer) for a team / exact template, with fallbacks. Never throws. */
 export async function loadTeamTemplate(
   sb: SupabaseClient, teamId: number | null, o: TeamTemplateOptions,
 ): Promise<TeamTemplate> {
@@ -409,7 +424,7 @@ export async function loadTeamTemplate(
       if (asset) return { asset, source: describeTeam(block), fromTeam: true };
       console.warn(`team ${teamId}: ${kind} ${block.ref.bucket}/${block.ref.path} could not be loaded`);
     } else if (teamId != null && name) {
-      console.log(`team ${teamId}: no "${name}" background in CCP`);
+      console.log(`team ${teamId}${o.ccpId != null ? ` (ccp ${o.ccpId})` : ""}: no "${name}" background in CCP`);
     }
     if (defaultPath) {
       const asset = await loadAsset(sb, o.assetBucket, defaultPath);
@@ -966,4 +981,327 @@ export function readReportFor(params: RequestParams, maxLength = 200): string | 
     return errorResponse(400, `reportFor must be at most ${maxLength} characters (got ${v.length})`);
   }
   return v;
+}
+
+// =====================================================================================
+// §8 CCP packages — every generated report is recorded as ONE CCP row of type 'package'
+//   CCP holds templates (type 'template') and packages (type 'package'). A package row stores:
+//     name, team_id           ← copied from the template used
+//     package_templateid      ← the template's CCP.id (NULL on template rows)
+//     property_address, prepared_for, url_signed_package, package_filename (storage object name)
+//   Request: ccpid null/missing = NEW package (package_templateid required);
+//            ccpid set          = REFRESH that package (package_templateid optional: default = the package's own).
+//   Flow: readCcpPackageRequest → resolveCcpPackage (validate BEFORE rendering) → render →
+//         publishCcpPackage (store + sign → insert/update row → refresh: delete the superseded PDF).
+// =====================================================================================
+/** Request parameter names. */
+export const CCP_ID_PARAM = "ccpid";
+export const CCP_TEMPLATE_PARAM = "package_templateid";
+
+export interface CcpPackageRequest {
+  /** Existing package to refresh; null = new package. */
+  ccpId: number | null;
+  /** Template to use; null = the refreshed package's own template. */
+  templateId: number | null;
+}
+
+export interface CcpTemplate { id: number; name: string; teamId: number }
+
+export interface CcpPackage {
+  id: number;
+  name: string;
+  teamId: number | null;
+  templateId: number | null;
+  propertyAddress: string | null;
+  preparedFor: string | null;
+  urlSignedPackage: string | null;
+  packageFilename: string | null;
+}
+
+export interface ResolvedCcpPackage {
+  template: CcpTemplate;
+  /** The package being refreshed; null for a new package. */
+  existing: CcpPackage | null;
+}
+
+export interface ResolveCcpPackageOptions {
+  /** The property's team; the template must belong to it. */
+  teamId: number | null;
+  /** A block name that identifies this report's templates, e.g. "Offer Contract Analysis Cover". */
+  reportBlockName: string;
+  /** One-line property address (CCP.property_address); a refreshed package must have the same address. */
+  propertyAddress: string;
+  /** Storage-name prefix of this report + subject, e.g. "Contract-Analysis_O12_". A refreshed package's
+   *  package_filename must start with it (stops one offer's/property's package overwriting another's). */
+  filenamePrefix?: string | null;
+}
+
+export interface PublishCcpPackageOptions {
+  /** Finished-packages bucket. Superseded PDFs are deleted only from this bucket. */
+  bucket: string;
+  /** New object name (flat) → CCP.package_filename. */
+  storagePath: string;
+  propertyAddress: string;
+  preparedFor: string;
+  /** Default FIFTY_YEARS_SECONDS. */
+  signedUrlTtlSeconds?: number;
+}
+
+export interface PublishedCcpPackage {
+  ccpId: number;
+  action: "created" | "refreshed";
+  bucket: string;
+  storagePath: string;
+  signedUrl: string;
+  signedUrlExpiresAt: string;
+  /** Refresh only: the superseded object that was deleted ("bucket/path"); null if none/not deleted. */
+  replacedObject: string | null;
+}
+
+const CCP_TEMPLATE_COLUMNS = "id, name, type, team_id";
+const CCP_PACKAGE_COLUMNS =
+  "id, name, type, team_id, package_templateid, property_address, prepared_for, url_signed_package, package_filename";
+
+/** null/missing/"" → null; positive integer → number; anything else → 400 Response. */
+function readOptionalId(params: RequestParams, name: string): number | null | Response {
+  const raw = params.get(name);
+  if (raw == null || (typeof raw === "string" && !raw.trim())) return null;
+  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : NaN;
+  if (!Number.isInteger(n) || n <= 0) return errorResponse(400, `${name} must be a positive integer or null`);
+  return n;
+}
+
+/** Reads ccpid + package_templateid. A new package (ccpid null) requires package_templateid. */
+export function readCcpPackageRequest(params: RequestParams): CcpPackageRequest | Response {
+  const ccpId = readOptionalId(params, CCP_ID_PARAM);
+  if (ccpId instanceof Response) return ccpId;
+  const templateId = readOptionalId(params, CCP_TEMPLATE_PARAM);
+  if (templateId instanceof Response) return templateId;
+  if (ccpId == null && templateId == null) {
+    return errorResponse(
+      400,
+      `${CCP_TEMPLATE_PARAM} is required for a new package (${CCP_ID_PARAM} null); ` +
+        `pass ${CCP_ID_PARAM} to refresh an existing package`,
+    );
+  }
+  return { ccpId, templateId };
+}
+
+async function selectCcp(sb: SupabaseClient, id: number, cols: string): Promise<Row | null> {
+  const { data, error } = await sb.from("CCP").select(cols).eq("id", id).maybeSingle();
+  if (error) throw new Error(`CCP ${id} lookup failed: ${error.message}`);
+  return data ?? null;
+}
+
+/**
+ * Validates the request BEFORE rendering. Throws ReportError:
+ *   404 package / template not found
+ *   409 ccpid is not a package · package has no template (pass one) · id is not a template ·
+ *       property has no team · template of another team · package of another team / address / subject
+ *   422 the template is for a different report (no reportBlockName block)
+ */
+export async function resolveCcpPackage(
+  sb: SupabaseClient, req: CcpPackageRequest, o: ResolveCcpPackageOptions,
+): Promise<ResolvedCcpPackage> {
+  // ---- Existing package (refresh) ----
+  let existing: CcpPackage | null = null;
+  if (req.ccpId != null) {
+    const r = await selectCcp(sb, req.ccpId, CCP_PACKAGE_COLUMNS);
+    if (!r) throw new ReportError(404, `CCP package ${req.ccpId} not found`);
+    if (r.type !== CCPType.CCP_TYPE_PACKAGE) {
+      throw new ReportError(
+        409,
+        `CCP ${req.ccpId} is of type "${r.type}", not "${CCPType.CCP_TYPE_PACKAGE}"; only packages can be refreshed`,
+      );
+    }
+    existing = {
+      id: Number(r.id),
+      name: String(r.name ?? ""),
+      teamId: num(r.team_id),
+      templateId: num(r.package_templateid),
+      propertyAddress: str(r.property_address),
+      preparedFor: str(r.prepared_for),
+      urlSignedPackage: str(r.url_signed_package),
+      packageFilename: str(r.package_filename),
+    };
+  }
+
+  // ---- Template (explicit, else the package's own) ----
+  const templateId = req.templateId ?? existing?.templateId ?? null;
+  if (templateId == null) {
+    throw new ReportError(
+      409,
+      `CCP package ${existing?.id} has no ${CCP_TEMPLATE_PARAM}; pass ${CCP_TEMPLATE_PARAM} to choose the template`,
+    );
+  }
+  const t = await selectCcp(sb, templateId, CCP_TEMPLATE_COLUMNS);
+  if (!t) throw new ReportError(404, `CCP template ${templateId} not found`);
+  if (t.type !== CCPType.CCP_TYPE_TEMPLATE) {
+    throw new ReportError(409, `CCP ${templateId} is of type "${t.type}", not "${CCPType.CCP_TYPE_TEMPLATE}"`);
+  }
+  const template: CcpTemplate = { id: Number(t.id), name: String(t.name ?? ""), teamId: Number(t.team_id) };
+
+  // ---- Team ----
+  if (o.teamId == null) {
+    throw new ReportError(409, `The property has no team, so CCP template ${template.id} cannot be used`);
+  }
+  if (template.teamId !== o.teamId) {
+    throw new ReportError(
+      409,
+      `CCP template ${template.id} ("${template.name}") belongs to team ${template.teamId}, ` +
+        `but the property belongs to team ${o.teamId}`,
+    );
+  }
+
+  // ---- Report kind: the template must have this report's block ----
+  const want = normName(o.reportBlockName);
+  const { data: blocks, error: bErr } = await sb
+    .from("CCP_CONTENT_BLOCKS")
+    .select("id, name")
+    .eq("ccp_id", template.id)
+    .not("url_signed_background", "is", null);
+  if (bErr) throw new Error(`CCP template ${template.id} blocks lookup failed: ${bErr.message}`);
+  if (!want || !((blocks as Row[]) ?? []).some((b) => normName(b.name).includes(want))) {
+    throw new ReportError(
+      422,
+      `CCP template ${template.id} ("${template.name}") is not a template for this report ` +
+        `(it has no "${o.reportBlockName}" block)`,
+    );
+  }
+
+  // ---- Refresh guards: same team, same property, same report subject ----
+  if (existing) {
+    if (existing.teamId != null && existing.teamId !== template.teamId) {
+      throw new ReportError(
+        409,
+        `CCP package ${existing.id} belongs to team ${existing.teamId}, but template ${template.id} belongs to team ${template.teamId}`,
+      );
+    }
+    if (existing.propertyAddress && normName(existing.propertyAddress) !== normName(o.propertyAddress)) {
+      throw new ReportError(
+        409,
+        `CCP package ${existing.id} is for "${existing.propertyAddress}", not "${o.propertyAddress}"`,
+      );
+    }
+    if (o.filenamePrefix && existing.packageFilename && !existing.packageFilename.startsWith(o.filenamePrefix)) {
+      throw new ReportError(
+        409,
+        `CCP package ${existing.id} ("${existing.packageFilename}") was not produced by this report for this ` +
+          `subject (expected a file starting "${o.filenamePrefix}")`,
+      );
+    }
+    if (existing.templateId != null && existing.templateId !== template.id) {
+      console.log(`CCP package ${existing.id}: template ${existing.templateId} → ${template.id}`);
+    }
+  }
+
+  return { template, existing };
+}
+
+/** Insert (ccpId null) or update the package row. Returns the row id. Throws Error on failure. */
+async function saveCcpRow(sb: SupabaseClient, ccpId: number | null, row: Record<string, unknown>): Promise<number> {
+  if (ccpId == null) {
+    const { data, error } = await sb.from("CCP").insert(row).select("id").single();
+    if (error) throw new Error(error.message);
+    return Number((data as Row).id);
+  }
+  const { data, error } = await sb
+    .from("CCP")
+    .update({ ...row, updated_at: new Date().toISOString() })
+    .eq("id", ccpId)
+    .eq("type", CCPType.CCP_TYPE_PACKAGE)
+    .select("id")
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error(`CCP package ${ccpId} no longer exists`);
+  return ccpId;
+}
+
+/** Deletes the refreshed package's previous PDF (only from `bucket`). Never throws. */
+async function removeSupersededPackage(
+  sb: SupabaseClient, old: CcpPackage, bucket: string, newPath: string,
+): Promise<string | null> {
+  const ref: StorageRef | null =
+    (old.urlSignedPackage ? parseStorageUrl(old.urlSignedPackage, bucket) : null) ??
+    (old.packageFilename ? { bucket, path: old.packageFilename } : null);
+  if (!ref) return null;
+  if (ref.bucket !== bucket) {
+    console.warn(`CCP package ${old.id}: previous PDF ${ref.bucket}/${ref.path} is outside "${bucket}"; left in place`);
+    return null;
+  }
+  if (ref.path === newPath) return null;
+  try {
+    const { data, error } = await sb.storage.from(bucket).remove([ref.path]);
+    if (error) {
+      console.warn(`CCP package ${old.id}: could not delete previous PDF ${bucket}/${ref.path}:`, error.message);
+      return null;
+    }
+    if (!data?.length) {
+      console.log(`CCP package ${old.id}: previous PDF ${bucket}/${ref.path} was already gone`);
+      return null;
+    }
+    return `${bucket}/${ref.path}`;
+  } catch (e) {
+    console.warn(`CCP package ${old.id}: delete of previous PDF ${bucket}/${ref.path} failed:`, e);
+    return null;
+  }
+}
+
+/**
+ * Stores + signs the PDF, inserts/updates the CCP package row, and (refresh) deletes the superseded PDF.
+ * Throws ReportError(500) on upload/sign/save failure; a save failure's detail includes signedUrl + storagePath.
+ */
+export async function publishCcpPackage(
+  sb: SupabaseClient, pdf: Uint8Array, pkg: ResolvedCcpPackage, o: PublishCcpPackageOptions,
+): Promise<PublishedCcpPackage> {
+  const stored = await storeAndSign(sb, o.bucket, o.storagePath, pdf, {
+    ttlSeconds: o.signedUrlTtlSeconds ?? FIFTY_YEARS_SECONDS,
+  });
+  if (!stored.ok) {
+    throw new ReportError(
+      500,
+      stored.stage === "upload"
+        ? `Upload to bucket "${o.bucket}" failed`
+        : "PDF stored, but creating a signed URL failed",
+      { message: stored.message, storagePath: o.storagePath },
+    );
+  }
+
+  const row = {
+    name: pkg.template.name,
+    type: CCPType.CCP_TYPE_PACKAGE,
+    team_id: pkg.template.teamId,
+    package_templateid: pkg.template.id,
+    property_address: o.propertyAddress,
+    prepared_for: o.preparedFor,
+    url_signed_package: stored.signedUrl,
+    package_filename: o.storagePath,
+  };
+
+  let ccpId: number;
+  try {
+    ccpId = await saveCcpRow(sb, pkg.existing?.id ?? null, row);
+  } catch (e) {
+    throw new ReportError(500, "PDF stored, but saving the CCP package record failed", {
+      message: e instanceof Error ? e.message : String(e),
+      ccpid: pkg.existing?.id ?? null,
+      bucket: o.bucket,
+      storagePath: o.storagePath,
+      signedUrl: stored.signedUrl,
+    });
+  }
+
+  const replacedObject = pkg.existing
+    ? await removeSupersededPackage(sb, pkg.existing, o.bucket, o.storagePath)
+    : null;
+
+  return {
+    ccpId,
+    action: pkg.existing ? "refreshed" : "created",
+    bucket: o.bucket,
+    storagePath: o.storagePath,
+    signedUrl: stored.signedUrl,
+    signedUrlExpiresAt: stored.expiresAt,
+    replacedObject,
+  };
 }

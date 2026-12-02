@@ -387,7 +387,7 @@ export interface OfferAnalysisResponse {
 }
 
 /**
- * Customer Capture Package (CCP) related types
+ * Customer Communications Package (CCP) related types
  */
 export enum CCPType {
   CCP_TYPE_TEMPLATE = 'template',

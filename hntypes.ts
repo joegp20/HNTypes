@@ -472,6 +472,7 @@ export interface CCP {
   team_id: number;
   property_address: string;
   prepared_for: string;
+  package_templateid?: number | null;
   url_signed_package?: string | null;
   package_filename?: string | null;
   content_blocks: ContentBlock[];

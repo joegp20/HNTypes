@@ -1,4 +1,14 @@
 // emailUtils.ts  (repo: joegp20/HNTypes)
+// Display text that email clients (Gmail, Outlook, Apple Mail) should NOT
+// auto-convert into links: street addresses, phone numbers, dates, domains.
+//  • Wrapped in an href-less <a> so Gmail won't add its own link
+//  • Zero-width non-joiners next to spaces/punctuation break pattern detection
+// Visually identical to plain text. The text is HTML-escaped for you.
+
+export const noAutoLink = (text: string, color = "#333333"): string =>
+  `<a style="color:${color};text-decoration:none;cursor:text;">` +
+  escapeHtml(text).replace(/([ .,@\-\/:])/g, "&zwnj;$1") +
+  `</a>`;
 
 // Escape text/attribute values so special characters don't break the HTML
 export const escapeHtml = (s: string): string =>

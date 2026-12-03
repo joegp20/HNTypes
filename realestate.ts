@@ -10,6 +10,7 @@
  *   "realestate": "https://raw.githubusercontent.com/joegp20/HNTypes/main/realestate.ts"
  *   "@supabase/supabase-js": "jsr:@supabase/supabase-js@2"
  * This file imports ./pdfReport.ts and ./hntypes.ts relatively → same commit, no extra import-map entries.
+ * CCPReportType is re-exported here, so report functions can import it from "realestate".
  *
  * Sections
  *   §1 Errors & sale window   ReportError, SaleWindow, loadActiveSaleWindow, isInWindow
@@ -31,6 +32,10 @@
  * mortgage_remaining, adjusted_cost_basis, tax_filing_status, seller_id, seller_context, agent_notes.
  *
  * Changes
+ *   1.4.0  §8 PublishCcpPackageOptions.reportType (REQUIRED, CCPReportType) → CCP.report_type, written in the
+ *          same insert/update as the rest of the package row (a refresh also corrects older rows).
+ *          Validated BEFORE the PDF is stored. PublishedCcpPackage.reportType returned.
+ *          Requires column CCP.report_type. Re-exports CCPReportType from ./hntypes.ts.
  *   1.3.0  §8 CCP packages: request params ccpid / package_templateid, validation (template type/team/report
  *          kind; package type/team/address/subject), store + sign + insert/update CCP + delete superseded PDF.
  *          Requires column CCP.package_templateid. Imports CCPType from ./hntypes.ts.
@@ -49,9 +54,12 @@ import {
   parseStorageUrl, type PDFDocument, type PDFFont, type PDFPage, refFromBucketLocation, type RequestParams,
   type Seg, type Severity, severityColor, sizeToFit, type StorageRef, storeAndSign, usd, wrapText,
 } from "./pdfReport.ts";
-import { CCPType } from "./hntypes.ts";
+import { CCPReportType, CCPType } from "./hntypes.ts";
 
-export const REALESTATE_VERSION = "1.3.0";
+// Re-export so report functions can `import { CCPReportType } from "realestate"` (no extra import-map entry)
+export { CCPReportType };
+
+export const REALESTATE_VERSION = "1.4.0";
 
 // ---- small helpers -----------------------------------------------------------------
 // deno-lint-ignore no-explicit-any
@@ -988,6 +996,7 @@ export function readReportFor(params: RequestParams, maxLength = 200): string | 
 //   CCP holds templates (type 'template') and packages (type 'package'). A package row stores:
 //     name, team_id           ← copied from the template used
 //     package_templateid      ← the template's CCP.id (NULL on template rows)
+//     report_type             ← which report produced it (CCPReportType, passed by the report function)
 //     property_address, prepared_for, url_signed_package, package_filename (storage object name)
 //   Request: ccpid null/missing = NEW package (package_templateid required);
 //            ccpid set          = REFRESH that package (package_templateid optional: default = the package's own).
@@ -1043,6 +1052,9 @@ export interface PublishCcpPackageOptions {
   storagePath: string;
   propertyAddress: string;
   preparedFor: string;
+  /** Which report produced this package → CCP.report_type. Must be a report value (> 0), e.g.
+   *  CCPReportType.CCP_TYPE_OFFERS_COMPARISON or CCPReportType.CCP_TYPE_OFFER_ANALYSIS. */
+  reportType: CCPReportType;
   /** Default FIFTY_YEARS_SECONDS. */
   signedUrlTtlSeconds?: number;
 }
@@ -1050,6 +1062,8 @@ export interface PublishCcpPackageOptions {
 export interface PublishedCcpPackage {
   ccpId: number;
   action: "created" | "refreshed";
+  /** The CCP.report_type written to the row. */
+  reportType: CCPReportType;
   bucket: string;
   storagePath: string;
   signedUrl: string;
@@ -1061,6 +1075,12 @@ export interface PublishedCcpPackage {
 const CCP_TEMPLATE_COLUMNS = "id, name, type, team_id";
 const CCP_PACKAGE_COLUMNS =
   "id, name, type, team_id, package_templateid, property_address, prepared_for, url_signed_package, package_filename";
+
+/** True when v is a CCPReportType member that identifies a report (> 0; 0 = not a report). */
+function isPackageReportType(v: unknown): v is CCPReportType {
+  return typeof v === "number" && Number.isInteger(v) && v > 0 &&
+    (Object.values(CCPReportType) as unknown[]).includes(v);
+}
 
 /** null/missing/"" → null; positive integer → number; anything else → 400 Response. */
 function readOptionalId(params: RequestParams, name: string): number | null | Response {
@@ -1248,12 +1268,21 @@ async function removeSupersededPackage(
 }
 
 /**
- * Stores + signs the PDF, inserts/updates the CCP package row, and (refresh) deletes the superseded PDF.
+ * Stores + signs the PDF, inserts/updates the CCP package row (incl. report_type), and (refresh) deletes
+ * the superseded PDF.
+ * Throws Error (before anything is stored) if o.reportType is not a report value.
  * Throws ReportError(500) on upload/sign/save failure; a save failure's detail includes signedUrl + storagePath.
  */
 export async function publishCcpPackage(
   sb: SupabaseClient, pdf: Uint8Array, pkg: ResolvedCcpPackage, o: PublishCcpPackageOptions,
 ): Promise<PublishedCcpPackage> {
+  // Programming error, not user input → plain Error (500). Checked first so no orphan PDF is stored.
+  if (!isPackageReportType(o.reportType)) {
+    throw new Error(
+      `publishCcpPackage: reportType ${JSON.stringify(o.reportType)} is not a CCPReportType report value (> 0)`,
+    );
+  }
+
   const stored = await storeAndSign(sb, o.bucket, o.storagePath, pdf, {
     ttlSeconds: o.signedUrlTtlSeconds ?? FIFTY_YEARS_SECONDS,
   });
@@ -1272,6 +1301,7 @@ export async function publishCcpPackage(
     type: CCPType.CCP_TYPE_PACKAGE,
     team_id: pkg.template.teamId,
     package_templateid: pkg.template.id,
+    report_type: o.reportType,
     property_address: o.propertyAddress,
     prepared_for: o.preparedFor,
     url_signed_package: stored.signedUrl,
@@ -1285,6 +1315,7 @@ export async function publishCcpPackage(
     throw new ReportError(500, "PDF stored, but saving the CCP package record failed", {
       message: e instanceof Error ? e.message : String(e),
       ccpid: pkg.existing?.id ?? null,
+      reportType: o.reportType,
       bucket: o.bucket,
       storagePath: o.storagePath,
       signedUrl: stored.signedUrl,
@@ -1298,6 +1329,7 @@ export async function publishCcpPackage(
   return {
     ccpId,
     action: pkg.existing ? "refreshed" : "created",
+    reportType: o.reportType,
     bucket: o.bucket,
     storagePath: o.storagePath,
     signedUrl: stored.signedUrl,

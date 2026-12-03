@@ -394,6 +394,12 @@ export enum CCPType {
   CCP_TYPE_PACKAGE = 'package',
 }
 
+export enum CCPReportType {
+  CCP_TYPE_TEMPLATE_NONREPORT = 0,
+  CCP_TYPE_OFFERS_COMPARISON = 1,
+  CCP_TYPE_OFFER_ANALYSIS = 2,
+}
+
 export enum ContentBlockType {
   CONTENT_BLOCK_TYPE_DYNAMIC = 'dynamic',
   CONTENT_BLOCK_TYPE_STATIC = 'static',

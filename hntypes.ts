@@ -496,6 +496,8 @@ export interface CCP {
   prepared_for: string | null;
   /** Package: CCP.id of the template used (null if that template was deleted). Template: null. */
   package_templateid: number | null;
+  /** Type of report */
+  report_type: CCPReportType;
   /** Package: long-lived (50-year) signed URL of the stored PDF. Template: null. */
   url_signed_package: string | null;
   /** Package: storage object name in the finished-packages bucket. Template: null. */

@@ -496,7 +496,8 @@ export interface CCP {
   prepared_for: string | null;
   /** Package: CCP.id of the template used (null if that template was deleted). Template: null. */
   package_templateid: number | null;
-  /** Type of report */
+  /** Template: 0 (CCP_TYPE_TEMPLATE_NONREPORT). Package: 1 offers comparison, 2 offer analysis
+   *  (pre-v6 packages show 0 until refreshed or backfilled). */
   report_type: CCPReportType;
   /** Package: long-lived (50-year) signed URL of the stored PDF. Template: null. */
   url_signed_package: string | null;

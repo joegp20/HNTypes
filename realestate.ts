@@ -21,7 +21,8 @@
  *   §6 Offer asks             splitBuyerAsks (OFFERS.buyer_asks → contingencies + buyer asks, full text)
  *   §7 Request helpers        readReportFor
  *   §8 CCP packages           readCcpPackageRequest, resolveCcpPackage, publishCcpPackage
- *                             (every generated report = one CCP row of type 'package')
+ *                             (every generated report = one CCP row of type 'package';
+ *                              templates may be the property team's own or SHARED "Unaffiliated" ones)
  *
  * Visibility rule (§1): a property is reportable only while it has an ACTIVE sale window
  * (PROPERTY_SALE_HNWINDOWS.is_active, at most one per property). Artifacts belong to the current
@@ -31,7 +32,17 @@
  * assessed value, listing agreement) are fetched only with { seller: true }. Never selected:
  * mortgage_remaining, adjusted_cost_basis, tax_filing_status, seller_id, seller_context, agent_notes.
  *
+ * Environment
+ *   SHARED_CCPTEMPLATE_TEAM_ID  integer >= 0 (optional; default 0). CCP templates with this team_id are
+ *                               SHARED: usable by every team. Same secret as get_ccps_byteam/_byagentid.
+ *
  * Changes
+ *   1.5.0  §8 SHARED templates: a template is accepted when its team_id is the property's team OR
+ *          SHARED_CCPTEMPLATE_TEAM_ID (exported). CcpTemplate.shared; ResolvedCcpPackage.packageTeamId
+ *          (= the property's team). Package rows are ALWAYS saved with the property's team (never the
+ *          shared id). Refresh guard compares the package's team with the PROPERTY's team, so a refresh
+ *          may switch between the team's branded template and a shared one.
+ *          §3 block tie-break by id (CCP_CONTENT_BLOCKS.number was dropped).
  *   1.4.0  §8 PublishCcpPackageOptions.reportType (REQUIRED, CCPReportType) → CCP.report_type, written in the
  *          same insert/update as the rest of the package row (a refresh also corrects older rows).
  *          Validated BEFORE the PDF is stored. PublishedCcpPackage.reportType returned.
@@ -59,7 +70,7 @@ import { CCPReportType, CCPType } from "./hntypes.ts";
 // Re-export so report functions can `import { CCPReportType } from "realestate"` (no extra import-map entry)
 export { CCPReportType };
 
-export const REALESTATE_VERSION = "1.4.0";
+export const REALESTATE_VERSION = "1.5.0";
 
 // ---- small helpers -----------------------------------------------------------------
 // deno-lint-ignore no-explicit-any
@@ -306,11 +317,13 @@ export async function loadPropertyPhoto(
 
 // =====================================================================================
 // §3 Branding — template cover + body backgrounds
-//   Exact template (ccpId set, e.g. from §8 resolveCcpPackage): only that CCP's blocks are used.
+//   Exact template (ccpId set, e.g. from §8 resolveCcpPackage): only that CCP's blocks are used — no team
+//   filter, so SHARED templates (validated by resolveCcpPackage) work the same as team templates.
 //   Otherwise: property.team_id → CCP (team_id, optional type, newest updated_at first);
 //   template = newest CCP that has the cover block; the body comes from the SAME CCP (never mixed);
 //   if no CCP has the cover, the body comes from the newest CCP that has one.
-//   CCP_CONTENT_BLOCKS: url_signed_background not null; names matched case/space/punctuation-insensitively.
+//   CCP_CONTENT_BLOCKS: url_signed_background not null; names matched case/space/punctuation-insensitively;
+//   several matching blocks → lowest block id wins.
 //   Body layer: CCP_CONTENT_BLOCKS.background_layer, else .type, when "under" | "over"
 //   (anything else, e.g. "static" or NULL → defaultBodyLayer). Covers are always drawn under their text.
 //   Fallbacks: default artwork paths → plain cover / no body.
@@ -357,7 +370,7 @@ async function findTeamBlocks(
 ): Promise<{ cover: TemplateBlock | null; body: TemplateBlock | null }> {
   let ccpIds: number[];
   if (o.ccpId != null) {
-    // Exact template (validated by the caller, e.g. resolveCcpPackage)
+    // Exact template (validated by the caller, e.g. resolveCcpPackage; may be a shared template)
     ccpIds = [o.ccpId];
   } else {
     let q = sb.from("CCP").select("id, type, updated_at").eq("team_id", teamId);
@@ -384,7 +397,7 @@ async function findTeamBlocks(
     if (!want) return null;
     const candidates = rows
       .filter((b) => Number(b.ccp_id) === ccpId && normName(b.name).includes(want))
-      .sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || a.id - b.id);
+      .sort((a, b) => Number(a.id) - Number(b.id));
     for (const b of candidates) {
       const ref = parseStorageUrl(String(b.url_signed_background ?? ""), o.assetBucket);
       if (ref) return { ref, ccpId, blockId: Number(b.id), layer: blockLayer(b) };
@@ -994,10 +1007,12 @@ export function readReportFor(params: RequestParams, maxLength = 200): string | 
 // =====================================================================================
 // §8 CCP packages — every generated report is recorded as ONE CCP row of type 'package'
 //   CCP holds templates (type 'template') and packages (type 'package'). A package row stores:
-//     name, team_id           ← copied from the template used
+//     name                    ← copied from the template used
+//     team_id                 ← the PROPERTY's team (also when the template is shared)
 //     package_templateid      ← the template's CCP.id (NULL on template rows)
 //     report_type             ← which report produced it (CCPReportType, passed by the report function)
 //     property_address, prepared_for, url_signed_package, package_filename (storage object name)
+//   Usable templates: the property team's own + SHARED ones (team_id = SHARED_CCPTEMPLATE_TEAM_ID).
 //   Request: ccpid null/missing = NEW package (package_templateid required);
 //            ccpid set          = REFRESH that package (package_templateid optional: default = the package's own).
 //   Flow: readCcpPackageRequest → resolveCcpPackage (validate BEFORE rendering) → render →
@@ -1007,6 +1022,19 @@ export function readReportFor(params: RequestParams, maxLength = 200): string | 
 export const CCP_ID_PARAM = "ccpid";
 export const CCP_TEMPLATE_PARAM = "package_templateid";
 
+/** Team id whose templates are shared by all teams. Env SHARED_CCPTEMPLATE_TEAM_ID (default 0). */
+function readSharedTemplateTeamId(): number {
+  const raw = (Deno.env.get("SHARED_CCPTEMPLATE_TEAM_ID") ?? "").trim();
+  if (raw === "") return 0;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    console.warn(`SHARED_CCPTEMPLATE_TEAM_ID="${raw}" is not a non-negative integer; using 0`);
+    return 0;
+  }
+  return n;
+}
+export const SHARED_CCPTEMPLATE_TEAM_ID = readSharedTemplateTeamId();
+
 export interface CcpPackageRequest {
   /** Existing package to refresh; null = new package. */
   ccpId: number | null;
@@ -1014,7 +1042,14 @@ export interface CcpPackageRequest {
   templateId: number | null;
 }
 
-export interface CcpTemplate { id: number; name: string; teamId: number }
+export interface CcpTemplate {
+  id: number;
+  name: string;
+  /** The template's own team_id (SHARED_CCPTEMPLATE_TEAM_ID for shared templates). */
+  teamId: number;
+  /** true when the template is shared by all teams. */
+  shared: boolean;
+}
 
 export interface CcpPackage {
   id: number;
@@ -1029,12 +1064,14 @@ export interface CcpPackage {
 
 export interface ResolvedCcpPackage {
   template: CcpTemplate;
+  /** Team the package row belongs to = the property's team (never the shared id). */
+  packageTeamId: number;
   /** The package being refreshed; null for a new package. */
   existing: CcpPackage | null;
 }
 
 export interface ResolveCcpPackageOptions {
-  /** The property's team; the template must belong to it. */
+  /** The property's team; the template must belong to it or be shared. The package is saved under it. */
   teamId: number | null;
   /** A block name that identifies this report's templates, e.g. "Offer Contract Analysis Cover". */
   reportBlockName: string;
@@ -1117,7 +1154,8 @@ async function selectCcp(sb: SupabaseClient, id: number, cols: string): Promise<
  * Validates the request BEFORE rendering. Throws ReportError:
  *   404 package / template not found
  *   409 ccpid is not a package · package has no template (pass one) · id is not a template ·
- *       property has no team · template of another team · package of another team / address / subject
+ *       property has no team · template of another team (and not shared) ·
+ *       package of another team / address / subject
  *   422 the template is for a different report (no reportBlockName block)
  */
 export async function resolveCcpPackage(
@@ -1159,17 +1197,23 @@ export async function resolveCcpPackage(
   if (t.type !== CCPType.CCP_TYPE_TEMPLATE) {
     throw new ReportError(409, `CCP ${templateId} is of type "${t.type}", not "${CCPType.CCP_TYPE_TEMPLATE}"`);
   }
-  const template: CcpTemplate = { id: Number(t.id), name: String(t.name ?? ""), teamId: Number(t.team_id) };
+  const templateTeamId = Number(t.team_id);
+  const template: CcpTemplate = {
+    id: Number(t.id),
+    name: String(t.name ?? ""),
+    teamId: templateTeamId,
+    shared: templateTeamId === SHARED_CCPTEMPLATE_TEAM_ID,
+  };
 
-  // ---- Team ----
+  // ---- Team: the property's own team template, or a shared template ----
   if (o.teamId == null) {
     throw new ReportError(409, `The property has no team, so CCP template ${template.id} cannot be used`);
   }
-  if (template.teamId !== o.teamId) {
+  if (!template.shared && template.teamId !== o.teamId) {
     throw new ReportError(
       409,
       `CCP template ${template.id} ("${template.name}") belongs to team ${template.teamId}, ` +
-        `but the property belongs to team ${o.teamId}`,
+        `but the property belongs to team ${o.teamId} (use one of that team's templates or a shared template)`,
     );
   }
 
@@ -1189,12 +1233,12 @@ export async function resolveCcpPackage(
     );
   }
 
-  // ---- Refresh guards: same team, same property, same report subject ----
+  // ---- Refresh guards: same team (the property's), same property, same report subject ----
   if (existing) {
-    if (existing.teamId != null && existing.teamId !== template.teamId) {
+    if (existing.teamId != null && existing.teamId !== o.teamId) {
       throw new ReportError(
         409,
-        `CCP package ${existing.id} belongs to team ${existing.teamId}, but template ${template.id} belongs to team ${template.teamId}`,
+        `CCP package ${existing.id} belongs to team ${existing.teamId}, but the property belongs to team ${o.teamId}`,
       );
     }
     if (existing.propertyAddress && normName(existing.propertyAddress) !== normName(o.propertyAddress)) {
@@ -1215,7 +1259,7 @@ export async function resolveCcpPackage(
     }
   }
 
-  return { template, existing };
+  return { template, packageTeamId: o.teamId, existing };
 }
 
 /** Insert (ccpId null) or update the package row. Returns the row id. Throws Error on failure. */
@@ -1268,8 +1312,8 @@ async function removeSupersededPackage(
 }
 
 /**
- * Stores + signs the PDF, inserts/updates the CCP package row (incl. report_type), and (refresh) deletes
- * the superseded PDF.
+ * Stores + signs the PDF, inserts/updates the CCP package row (incl. report_type; team = the property's),
+ * and (refresh) deletes the superseded PDF.
  * Throws Error (before anything is stored) if o.reportType is not a report value.
  * Throws ReportError(500) on upload/sign/save failure; a save failure's detail includes signedUrl + storagePath.
  */
@@ -1299,7 +1343,7 @@ export async function publishCcpPackage(
   const row = {
     name: pkg.template.name,
     type: CCPType.CCP_TYPE_PACKAGE,
-    team_id: pkg.template.teamId,
+    team_id: pkg.packageTeamId,
     package_templateid: pkg.template.id,
     report_type: o.reportType,
     property_address: o.propertyAddress,

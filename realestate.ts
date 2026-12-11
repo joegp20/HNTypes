@@ -7,9 +7,10 @@
  *
  * Usage (function deno.json):
  *   "pdfReport":  "https://raw.githubusercontent.com/joegp20/HNTypes/main/pdfReport.ts"
- *   "realestate": "https://raw.githubusercontent.com/joegp20/HNTypes/main/realestate.ts"
+ *   "realestate": "https://raw.githubusercontent.com/joegp20/HNTypes/main/realestate.ts?v=1.6.0"
  *   "@supabase/supabase-js": "jsr:@supabase/supabase-js@2"
  * This file imports ./pdfReport.ts and ./hntypes.ts relatively → same commit, no extra import-map entries.
+ * Bump the "?v=" query on every realestate release so deploys never reuse a cached older copy.
  * CCPReportType is re-exported here, so report functions can import it from "realestate".
  *
  * Sections
@@ -19,7 +20,7 @@
  *   §4 Sections               propertyCardLines, drawPropertyCard, drawTermsGrid, drawChecklist
  *   §5 Contract analysis      parseContractAnalysis, findingCountLine, drawContractAnalysis
  *   §6 Offer asks             splitBuyerAsks (OFFERS.buyer_asks → contingencies + buyer asks, full text)
- *   §7 Request helpers        readReportFor
+ *   §7 Request helpers        readReportForRequest, effectiveReportFor ("Prepared For" incl. refresh reuse)
  *   §8 CCP packages           readCcpPackageRequest, resolveCcpPackage, publishCcpPackage
  *                             (every generated report = one CCP row of type 'package';
  *                              templates may be the property team's own or SHARED "Unaffiliated" ones)
@@ -37,6 +38,11 @@
  *                               SHARED: usable by every team. Same secret as get_ccps_byteam/_byagentid.
  *
  * Changes
+ *   1.6.0  §7 "Prepared For" reuse on refresh. readReportFor REPLACED by readReportForRequest, which
+ *          distinguishes omitted (null/missing) from reset ("" / whitespace) from custom text.
+ *          effectiveReportFor(request, existingPackage): custom → it ("request"); omitted on a refresh →
+ *          the package's previous CCP.prepared_for, i.e. whatever printed last ("inherited"); otherwise →
+ *          null = the report's current default ("default").
  *   1.5.0  §8 SHARED templates: a template is accepted when its team_id is the property's team OR
  *          SHARED_CCPTEMPLATE_TEAM_ID (exported). CcpTemplate.shared; ResolvedCcpPackage.packageTeamId
  *          (= the property's team). Package rows are ALWAYS saved with the property's team (never the
@@ -70,7 +76,7 @@ import { CCPReportType, CCPType } from "./hntypes.ts";
 // Re-export so report functions can `import { CCPReportType } from "realestate"` (no extra import-map entry)
 export { CCPReportType };
 
-export const REALESTATE_VERSION = "1.5.0";
+export const REALESTATE_VERSION = "1.6.0";
 
 // ---- small helpers -----------------------------------------------------------------
 // deno-lint-ignore no-explicit-any
@@ -986,22 +992,51 @@ export function splitBuyerAsks(raw: unknown, o: { hiddenKeys?: string[] } = {}):
 }
 
 // =====================================================================================
-// §7 Request helpers
+// §7 Request helpers — "Prepared For" (reportFor / ReportFor, body or query)
+//   omitted  (null / missing)     → NEW: the report's default · REFRESH: reuse the package's previous
+//                                   CCP.prepared_for (whatever printed last, custom or default)
+//   reset    ("" / whitespace)    → the report's CURRENT default (new or refresh)
+//   custom   (text, ≤ maxLength)  → that text
 // =====================================================================================
-/**
- * Optional cover "Prepared For" override from the request ("reportFor" or "ReportFor", body or query).
- * Returns the trimmed text, null (use the report's default), or a 400 Response.
- */
-export function readReportFor(params: RequestParams, maxLength = 200): string | null | Response {
+export type ReportForRequest =
+  | { kind: "omitted" }
+  | { kind: "reset" }
+  | { kind: "custom"; value: string };
+
+/** Where the effective "Prepared For" came from. */
+export type ReportForSource = "request" | "inherited" | "default";
+
+export interface EffectiveReportFor {
+  /** Text to pass to the cover as reportFor; null = use the report's default. */
+  reportFor: string | null;
+  source: ReportForSource;
+}
+
+/** Reads reportFor / ReportFor. Returns the request kind or a 400 Response. */
+export function readReportForRequest(params: RequestParams, maxLength = 200): ReportForRequest | Response {
   const raw = params.get("reportFor") ?? params.get("ReportFor");
-  if (raw == null) return null;
-  if (typeof raw !== "string") return errorResponse(400, "reportFor must be a string or null");
+  if (raw == null) return { kind: "omitted" };
+  if (typeof raw !== "string") return errorResponse(400, "reportFor must be a string, \"\" (reset to default) or null");
   const v = raw.replace(/\s+/g, " ").trim();
-  if (!v) return null;
+  if (!v) return { kind: "reset" };
   if (v.length > maxLength) {
     return errorResponse(400, `reportFor must be at most ${maxLength} characters (got ${v.length})`);
   }
-  return v;
+  return { kind: "custom", value: v };
+}
+
+/**
+ * Effective "Prepared For" for this run. `existing` = the package being refreshed (from resolveCcpPackage),
+ * null for a new package. Inherited text is reused exactly as stored in CCP.prepared_for.
+ */
+export function effectiveReportFor(
+  req: ReportForRequest, existing: Pick<CcpPackage, "preparedFor"> | null,
+): EffectiveReportFor {
+  if (req.kind === "custom") return { reportFor: req.value, source: "request" };
+  if (req.kind === "omitted" && existing?.preparedFor) {
+    return { reportFor: existing.preparedFor, source: "inherited" };
+  }
+  return { reportFor: null, source: "default" };
 }
 
 // =====================================================================================
@@ -1011,12 +1046,13 @@ export function readReportFor(params: RequestParams, maxLength = 200): string | 
 //     team_id                 ← the PROPERTY's team (also when the template is shared)
 //     package_templateid      ← the template's CCP.id (NULL on template rows)
 //     report_type             ← which report produced it (CCPReportType, passed by the report function)
-//     property_address, prepared_for, url_signed_package, package_filename (storage object name)
+//     prepared_for            ← the "Prepared For" text the cover printed (reused by a refresh, §7)
+//     property_address, url_signed_package, package_filename (storage object name)
 //   Usable templates: the property team's own + SHARED ones (team_id = SHARED_CCPTEMPLATE_TEAM_ID).
 //   Request: ccpid null/missing = NEW package (package_templateid required);
 //            ccpid set          = REFRESH that package (package_templateid optional: default = the package's own).
-//   Flow: readCcpPackageRequest → resolveCcpPackage (validate BEFORE rendering) → render →
-//         publishCcpPackage (store + sign → insert/update row → refresh: delete the superseded PDF).
+//   Flow: readCcpPackageRequest → resolveCcpPackage (validate BEFORE rendering) → effectiveReportFor →
+//         render → publishCcpPackage (store + sign → insert/update row → refresh: delete the superseded PDF).
 // =====================================================================================
 /** Request parameter names. */
 export const CCP_ID_PARAM = "ccpid";
@@ -1057,6 +1093,7 @@ export interface CcpPackage {
   teamId: number | null;
   templateId: number | null;
   propertyAddress: string | null;
+  /** What the cover printed last time (trimmed; null if empty). Reused by §7 effectiveReportFor. */
   preparedFor: string | null;
   urlSignedPackage: string | null;
   packageFilename: string | null;
@@ -1088,6 +1125,7 @@ export interface PublishCcpPackageOptions {
   /** New object name (flat) → CCP.package_filename. */
   storagePath: string;
   propertyAddress: string;
+  /** The "Prepared For" text the cover printed → CCP.prepared_for. */
   preparedFor: string;
   /** Which report produced this package → CCP.report_type. Must be a report value (> 0), e.g.
    *  CCPReportType.CCP_TYPE_OFFERS_COMPARISON or CCPReportType.CCP_TYPE_OFFER_ANALYSIS. */

@@ -7,6 +7,8 @@
  * Usage (function deno.json):
  *   "pdfReport": "https://raw.githubusercontent.com/joegp20/HNTypes/main/pdfReport.ts"
  *   "@supabase/supabase-js": "jsr:@supabase/supabase-js@2"
+ * Keep this entry WITHOUT a "?v=" query: realestate.ts imports ./pdfReport.ts relatively, and both must
+ * resolve to the same URL so the function loads ONE copy of this module.
  *
  * Import pdf-lib ONLY through this module (see §0) so every caller shares one pdf-lib instance.
  *
@@ -31,6 +33,8 @@
  *   - Date-only values format in UTC; timestamps in a display time zone (default America/New_York).
  *
  * Changes
+ *   1.3.0  drawRadar({ showValues }) — false draws axis labels without the numeric values
+ *          (default true = unchanged). Label block re-centers for one line.
  *   1.2.0  Watermark overlays: drawOverlay (final pass, Multiply blend), BackgroundLayer type,
  *          drawEmbeddedBackground/drawImageCover take { opacity, blendMode }, BlendMode re-export.
  *   1.1.0  Page backgrounds embedded once and reused: embedPageBackground, drawEmbeddedBackground,
@@ -45,7 +49,7 @@ import {
 import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { safeUrlFetch, streamToBuffer, ultrasafeBase64Encode } from "./pdfUtils.ts";
 
-export const PDF_REPORT_VERSION = "1.2.0";
+export const PDF_REPORT_VERSION = "1.3.0";
 
 // =====================================================================================
 // §0 Re-exports — callers import pdf-lib from here (single pdf-lib instance/types)
@@ -297,15 +301,21 @@ export function drawLinkText(
   return tw;
 }
 
-/** Radar (spider) chart; values 0..1 clockwise from top; labels show name + value×100. */
+/**
+ * Radar (spider) chart; values 0..1 clockwise from top. Each axis is labeled with its name and,
+ * when showValues (default true), the value×100 on a second line.
+ */
 export function drawRadar(page: PDFPage, o: {
   cx: number; cy: number; r: number;
   values: number[];
   labels: string[];
   labelFont: PDFFont; valueFont: PDFFont; size?: number;
   fill: Color; stroke: Color; grid: Color; bg: Color; text: Color;
+  /** Print the numeric value (×100) under each axis label. Default true. */
+  showValues?: boolean;
 }) {
   const n = o.values.length, size = o.size ?? 7;
+  const showValues = o.showValues ?? true;
   const ang = (i: number) => -Math.PI / 2 + (2 * Math.PI * i) / n; // SVG space: y down → clockwise
   const local = (i: number, f: number): [number, number] =>
     [o.r + f * o.r * Math.cos(ang(i)), o.r + f * o.r * Math.sin(ang(i))];
@@ -332,21 +342,25 @@ export function drawRadar(page: PDFPage, o: {
     page.drawCircle({ x: origin.x + lx, y: origin.y - ly, size: 1.6, color: o.stroke });
   });
 
-  // Labels: name + score, positioned outside each vertex
+  // Labels: name (+ value), positioned outside each vertex
+  const lines = showValues ? 2 : 1;
+  const blockH = lines * size + (lines - 1);          // text block height (1 pt between lines)
   o.labels.forEach((label, i) => {
     const a = ang(i), cos = Math.cos(a), sin = Math.sin(a);
     const px = o.cx + (o.r + 7) * cos;
     const py = o.cy - (o.r + 7) * sin;
-    const value = String(Math.round((o.values[i] ?? 0) * 100));
     const lw = o.labelFont.widthOfTextAtSize(label, size);
-    const vw = o.valueFont.widthOfTextAtSize(value, size);
     const lineX = (w: number) => (Math.abs(cos) < 0.25 ? px - w / 2 : cos > 0 ? px : px - w);
-    const blockTop = sin < -0.5 ? py + 2 * size + 3   // top vertex: block above
+    const blockTop = sin < -0.5 ? py + blockH + 2     // top vertex: block above
                    : sin > 0.5  ? py - 2              // bottom vertices: block below
-                   : py + size + 0.5;                 // sides: vertically centered
+                   : py + blockH / 2;                 // sides: vertically centered
     const b1 = blockTop - size * 0.8;
     page.drawText(label, { x: lineX(lw), y: b1, size, font: o.labelFont, color: o.text });
-    page.drawText(value, { x: lineX(vw), y: b1 - size - 1, size, font: o.valueFont, color: o.text });
+    if (showValues) {
+      const value = String(Math.round((o.values[i] ?? 0) * 100));
+      const vw = o.valueFont.widthOfTextAtSize(value, size);
+      page.drawText(value, { x: lineX(vw), y: b1 - size - 1, size, font: o.valueFont, color: o.text });
+    }
   });
 }
 
@@ -421,7 +435,7 @@ export const BOTTOM = 42;
 /** Usable content height on a running page. */
 export const PAGE_AVAIL = CONTENT_TOP - BOTTOM;
 
-/** Band: bold `left` text (truncated to leftShare of the width) and regular `right` text. */
+/** Band: bold `left` text (truncated to leftShare of the width) and regular `right` text ("" = none). */
 export function drawBand(page: PDFPage, fonts: Fonts, left: string, right: string, leftShare = 0.58) {
   page.drawRectangle({ x: 0, y: PAGE.h - BAND_H, width: PAGE.w, height: BAND_H, color: C.brand });
   const baseline = PAGE.h - BAND_H / 2 - BAND_FS * 0.35;
@@ -453,7 +467,7 @@ export function addRunningPage(
 }
 
 export interface FooterOptions {
-  /** Left footer text, e.g. "Confidential - street - Prepared date". */
+  /** Left footer text, e.g. "Confidential - street". */
   left: string;
   /** Small centered line under the footer, e.g. "Powered by …". */
   center?: string;

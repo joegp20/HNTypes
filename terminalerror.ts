@@ -14,7 +14,8 @@
 // FAILURE_CODES MUST match public.dlq_failure_code_is_valid() in the DB.
 // Unknown codes are stored as 'other' by the DLQ functions (never blocks).
 //
-// Backward compatible: `new TerminalError(message)` still works (code 'other').
+// BACKWARD COMPATIBLE: `new TerminalError(message)` still works (code 'other');
+// class name, .name, and instanceof behavior are unchanged.
 
 export const FAILURE_CODES = [
   'no_property_match',      // replay-eligible

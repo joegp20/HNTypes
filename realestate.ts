@@ -2,26 +2,28 @@
  * realestate.ts — shared REAL-ESTATE layer for HN report Edge Functions (Supabase + pdf-lib).
  *
  * Sits on top of pdfReport.ts (generic rendering). Unlike pdfReport, this file knows the HN schema:
- * PROPERTY_FOR_SALE, PROPERTY_SALE_HNWINDOWS, PROPERTY_PICTURE_FILES, CCP, CCP_CONTENT_BLOCKS and the
+ * PROPERTY_FOR_SALE, PROPERTY_SALE_HNWINDOWS, PROPERTY_PICTURE_FILES, CCP, CCP_CONTENT_BLOCKS, OFFERS and the
  * OFFERS.analysis / OFFERS.buyer_asks jsonb shapes. Keep the HNTypes repo PRIVATE.
  *
  * Usage (function deno.json):
  *   "pdfReport":  "https://raw.githubusercontent.com/joegp20/HNTypes/main/pdfReport.ts"
- *   "realestate": "https://raw.githubusercontent.com/joegp20/HNTypes/main/realestate.ts?v=1.6.0"
+ *   "realestate": "https://raw.githubusercontent.com/joegp20/HNTypes/main/realestate.ts?v=1.7.0"
  *   "@supabase/supabase-js": "jsr:@supabase/supabase-js@2"
  * This file imports ./pdfReport.ts and ./hntypes.ts relatively → same commit, no extra import-map entries.
  * Bump the "?v=" query on every realestate release so deploys never reuse a cached older copy.
  * CCPReportType is re-exported here, so report functions can import it from "realestate".
  *
  * Sections
- *   §1 Errors & sale window   ReportError, SaleWindow, loadActiveSaleWindow, isInWindow
+ *   §1 Errors & sale window   ReportError (+ code), ReportErrorCode, reportErrorResponse, codedErrorResponse,
+ *                             SaleWindow, loadActiveSaleWindow, isInWindow
  *   §2 Property               PropertyModel / SellerPropertyModel, explicit columns, loadListedProperty, loadPropertyPhoto
  *   §3 Branding               loadTeamTemplate – cover + body backgrounds (and body layer) from a CCP template
  *   §4 Sections               propertyCardLines, drawPropertyCard, drawTermsGrid, drawChecklist
  *   §5 Contract analysis      parseContractAnalysis, findingCountLine, drawContractAnalysis
  *   §6 Offer asks             splitBuyerAsks (OFFERS.buyer_asks → contingencies + buyer asks, full text)
  *   §7 Request helpers        readReportForRequest, effectiveReportFor ("Prepared For" incl. refresh reuse)
- *   §8 CCP packages           readCcpPackageRequest, resolveCcpPackage, publishCcpPackage
+ *   §8 CCP packages           readCcpPackageRequest, loadCcpPackage, resolveCcpPackage, publishCcpPackage,
+ *                             cleanPackageFilename, offerExists
  *                             (every generated report = one CCP row of type 'package';
  *                              templates may be the property team's own or SHARED "Unaffiliated" ones)
  *
@@ -38,6 +40,25 @@
  *                               SHARED: usable by every team. Same secret as get_ccps_byteam/_byagentid.
  *
  * Changes
+ *   1.7.0  §8 Caller-chosen file name + in-place refresh + pinned subject.
+ *          - Request "packageFilename" (NEW packages only): cleaned by cleanPackageFilename (extension dropped,
+ *            spaces → "-", only A–Z a–z 0–9 _ - kept, ≤ 100 chars, ".pdf" forced). Empty after cleanup →
+ *            400 PACKAGE_FILENAME_INVALID. Name already in the bucket → 409 PACKAGE_FILENAME_EXISTS (checked
+ *            before rendering and enforced atomically by the upload). On a refresh it is ignored (logged).
+ *          - The storage name is decided by resolveCcpPackage (ResolvedCcpPackage.storagePath): refresh =
+ *            the package's existing package_filename; new = the custom name, else options.defaultFilename.
+ *            PublishCcpPackageOptions.storagePath REMOVED.
+ *          - Refresh OVERWRITES the same object (upsert); every upload uses cacheControl 60 s so old signed
+ *            links show the new PDF quickly. A refreshed package keeps its file name.
+ *          - Refresh subject guard: CCP.report_type must equal options.reportType (REQUIRED) and, when both
+ *            are known, CCP.offer_id must equal options.offerId. The filename-prefix check now applies only
+ *            to legacy rows with no report_type.
+ *          - CCP.offer_id written when PublishCcpPackageOptions.offerId is set (Offer Contract Analysis).
+ *          - loadCcpPackage exported (callers read CCP.offer_id before loading the report); resolve accepts it
+ *            preloaded via options.existing. offerExists(sb, id) helper.
+ *          §1 ReportError.code (fixed ReportErrorCode values) + reportErrorResponse / codedErrorResponse:
+ *          error JSON is { error, code, detail } (code null unless a fixed code applies).
+ *          Requires column CCP.offer_id (migration M-R1). storeAndSign is no longer used here.
  *   1.6.0  §7 "Prepared For" reuse on refresh. readReportFor REPLACED by readReportForRequest, which
  *          distinguishes omitted (null/missing) from reset ("" / whitespace) from custom text.
  *          effectiveReportFor(request, existingPackage): custom → it ("request"); omitted on a refresh →
@@ -69,14 +90,14 @@ import {
   drawAligned, drawImageCover, drawRoundedRect, embedImage, errorResponse, fetchImage, type Field,
   FIFTY_YEARS_SECONDS, type Flow, type Fonts, humanize, type ImageAsset, loadAsset, PAGE, parseBackgroundLayer,
   parseStorageUrl, type PDFDocument, type PDFFont, type PDFPage, refFromBucketLocation, type RequestParams,
-  type Seg, type Severity, severityColor, sizeToFit, type StorageRef, storeAndSign, usd, wrapText,
+  type Seg, type Severity, severityColor, sizeToFit, type StorageRef, usd, wrapText,
 } from "./pdfReport.ts";
 import { CCPReportType, CCPType } from "./hntypes.ts";
 
 // Re-export so report functions can `import { CCPReportType } from "realestate"` (no extra import-map entry)
 export { CCPReportType };
 
-export const REALESTATE_VERSION = "1.6.0";
+export const REALESTATE_VERSION = "1.7.0";
 
 // ---- small helpers -----------------------------------------------------------------
 // deno-lint-ignore no-explicit-any
@@ -99,16 +120,42 @@ const normName = (s: unknown) => String(s ?? "").toLowerCase().replace(/[^a-z0-9
 // =====================================================================================
 // §1 Errors & sale window
 // =====================================================================================
-/** Expected, user-facing failure with an HTTP status (404 not found, 409 not listed, …). */
+/** Fixed, machine-readable error codes the UI may branch on (returned as "code" in error JSON). */
+export const ReportErrorCode = {
+  /** 409 – a report with the requested packageFilename already exists. */
+  PACKAGE_FILENAME_EXISTS: "PACKAGE_FILENAME_EXISTS",
+  /** 400 – packageFilename is not a string or has no usable characters. */
+  PACKAGE_FILENAME_INVALID: "PACKAGE_FILENAME_INVALID",
+  /** 404 – the offer a report was created for no longer exists (refresh). */
+  REPORT_OFFER_UNAVAILABLE: "REPORT_OFFER_UNAVAILABLE",
+} as const;
+export type ReportErrorCode = typeof ReportErrorCode[keyof typeof ReportErrorCode];
+
+/** Expected, user-facing failure with an HTTP status (404 not found, 409 not listed, …) and optional code. */
 export class ReportError extends Error {
   readonly status: number;
   readonly detail: unknown;
-  constructor(status: number, message: string, detail?: unknown) {
+  /** Fixed ReportErrorCode for errors the UI branches on; null otherwise. */
+  readonly code: ReportErrorCode | null;
+  constructor(status: number, message: string, detail?: unknown, code?: ReportErrorCode | null) {
     super(message);
     this.name = "ReportError";
     this.status = status;
     this.detail = detail ?? null;
+    this.code = code ?? null;
   }
+}
+
+/** Error JSON with a code: { error, code, detail }. */
+export function codedErrorResponse(
+  status: number, message: string, code: ReportErrorCode | null, detail?: unknown,
+): Response {
+  return Response.json({ error: message, code, detail: detail ?? null }, { status });
+}
+
+/** ReportError → { error, code, detail } with the error's status. */
+export function reportErrorResponse(e: ReportError): Response {
+  return codedErrorResponse(e.status, e.message, e.code, e.detail);
 }
 
 export interface SaleWindow {
@@ -1046,17 +1093,28 @@ export function effectiveReportFor(
 //     team_id                 ← the PROPERTY's team (also when the template is shared)
 //     package_templateid      ← the template's CCP.id (NULL on template rows)
 //     report_type             ← which report produced it (CCPReportType, passed by the report function)
+//     offer_id                ← the offer the report is about (Offer Contract Analysis only; pinned at create)
 //     prepared_for            ← the "Prepared For" text the cover printed (reused by a refresh, §7)
-//     property_address, url_signed_package, package_filename (storage object name)
+//     property_address, url_signed_package, package_filename (storage object name, flat)
 //   Usable templates: the property team's own + SHARED ones (team_id = SHARED_CCPTEMPLATE_TEAM_ID).
-//   Request: ccpid null/missing = NEW package (package_templateid required);
-//            ccpid set          = REFRESH that package (package_templateid optional: default = the package's own).
-//   Flow: readCcpPackageRequest → resolveCcpPackage (validate BEFORE rendering) → effectiveReportFor →
-//         render → publishCcpPackage (store + sign → insert/update row → refresh: delete the superseded PDF).
+//   Request: ccpid null/missing = NEW package (package_templateid required; packageFilename optional);
+//            ccpid set          = REFRESH that package (package_templateid optional: default = the package's own;
+//                                 packageFilename ignored – the package keeps its name).
+//   File name: NEW → cleanPackageFilename(packageFilename) else the report's auto name;
+//              REFRESH → the package's existing package_filename, overwritten in place.
+//   Flow: readCcpPackageRequest → [loadCcpPackage] → resolveCcpPackage (validate BEFORE rendering) →
+//         effectiveReportFor → render → publishCcpPackage (store + sign → insert/update row).
 // =====================================================================================
 /** Request parameter names. */
 export const CCP_ID_PARAM = "ccpid";
 export const CCP_TEMPLATE_PARAM = "package_templateid";
+export const CCP_FILENAME_PARAM = "packageFilename";
+
+/** Max length of a caller-chosen name, before ".pdf". */
+export const PACKAGE_FILENAME_MAX = 100;
+
+/** Cache time for stored packages; short so a refreshed (overwritten) PDF shows up quickly on old links. */
+const PACKAGE_CACHE_SECONDS = 60;
 
 /** Team id whose templates are shared by all teams. Env SHARED_CCPTEMPLATE_TEAM_ID (default 0). */
 function readSharedTemplateTeamId(): number {
@@ -1076,6 +1134,10 @@ export interface CcpPackageRequest {
   ccpId: number | null;
   /** Template to use; null = the refreshed package's own template. */
   templateId: number | null;
+  /** NEW packages only: the cleaned caller-chosen storage name ("Name.pdf"); null = auto-generated. */
+  filename: string | null;
+  /** REFRESH only: a packageFilename that was passed and is ignored (for the log); null if none. */
+  ignoredFilename: string | null;
 }
 
 export interface CcpTemplate {
@@ -1092,6 +1154,10 @@ export interface CcpPackage {
   name: string;
   teamId: number | null;
   templateId: number | null;
+  /** CCP.report_type (null/0 on legacy rows). */
+  reportType: number | null;
+  /** CCP.offer_id – the offer an Offer Contract Analysis package was created for (null otherwise). */
+  offerId: number | null;
   propertyAddress: string | null;
   /** What the cover printed last time (trimmed; null if empty). Reused by §7 effectiveReportFor. */
   preparedFor: string | null;
@@ -1099,12 +1165,20 @@ export interface CcpPackage {
   packageFilename: string | null;
 }
 
+/** Where the storage name came from: caller (new), the package being refreshed, or the auto name. */
+export type FilenameSource = "request" | "inherited" | "default";
+
 export interface ResolvedCcpPackage {
   template: CcpTemplate;
   /** Team the package row belongs to = the property's team (never the shared id). */
   packageTeamId: number;
   /** The package being refreshed; null for a new package. */
   existing: CcpPackage | null;
+  /** Object name to write (flat) → CCP.package_filename. Refresh = the existing name (overwritten). */
+  storagePath: string;
+  filenameSource: FilenameSource;
+  /** true when storagePath is a caller-chosen name (new or inherited) rather than the report's auto name. */
+  customFilename: boolean;
 }
 
 export interface ResolveCcpPackageOptions {
@@ -1114,22 +1188,32 @@ export interface ResolveCcpPackageOptions {
   reportBlockName: string;
   /** One-line property address (CCP.property_address); a refreshed package must have the same address. */
   propertyAddress: string;
-  /** Storage-name prefix of this report + subject, e.g. "Contract-Analysis_O12_". A refreshed package's
-   *  package_filename must start with it (stops one offer's/property's package overwriting another's). */
+  /** Which report this is; a refreshed package with a report_type must have the same one. */
+  reportType: CCPReportType;
+  /** Offer Contract Analysis: the report's offer; a refreshed package with an offer_id must have the same one. */
+  offerId?: number | null;
+  /** Finished-packages bucket (used to check that a caller-chosen name is free). */
+  bucket: string;
+  /** Auto-generated object name, used when the caller gives no name (and for legacy rows without one). */
+  defaultFilename: string;
+  /** Storage-name prefix of this report + subject, e.g. "Contract-Analysis_O12_". Used for (a) the legacy
+   *  refresh guard on rows without report_type and (b) telling auto names from caller-chosen ones. */
   filenamePrefix?: string | null;
+  /** The package being refreshed, if the caller already loaded it with loadCcpPackage (same ccpid). */
+  existing?: CcpPackage | null;
 }
 
 export interface PublishCcpPackageOptions {
   /** Finished-packages bucket. Superseded PDFs are deleted only from this bucket. */
   bucket: string;
-  /** New object name (flat) → CCP.package_filename. */
-  storagePath: string;
   propertyAddress: string;
   /** The "Prepared For" text the cover printed → CCP.prepared_for. */
   preparedFor: string;
   /** Which report produced this package → CCP.report_type. Must be a report value (> 0), e.g.
    *  CCPReportType.CCP_TYPE_OFFERS_COMPARISON or CCPReportType.CCP_TYPE_OFFER_ANALYSIS. */
   reportType: CCPReportType;
+  /** → CCP.offer_id (Offer Contract Analysis). Omit/null to leave the column untouched. */
+  offerId?: number | null;
   /** Default FIFTY_YEARS_SECONDS. */
   signedUrlTtlSeconds?: number;
 }
@@ -1143,13 +1227,16 @@ export interface PublishedCcpPackage {
   storagePath: string;
   signedUrl: string;
   signedUrlExpiresAt: string;
-  /** Refresh only: the superseded object that was deleted ("bucket/path"); null if none/not deleted. */
+  /** true when an existing object was overwritten in place (refresh). */
+  overwritten: boolean;
+  /** Refresh only: a superseded object under a DIFFERENT name that was deleted ("bucket/path"); usually null. */
   replacedObject: string | null;
 }
 
 const CCP_TEMPLATE_COLUMNS = "id, name, type, team_id";
 const CCP_PACKAGE_COLUMNS =
-  "id, name, type, team_id, package_templateid, property_address, prepared_for, url_signed_package, package_filename";
+  "id, name, type, team_id, package_templateid, report_type, offer_id, property_address, prepared_for, " +
+  "url_signed_package, package_filename";
 
 /** True when v is a CCPReportType member that identifies a report (> 0; 0 = not a report). */
 function isPackageReportType(v: unknown): v is CCPReportType {
@@ -1166,7 +1253,32 @@ function readOptionalId(params: RequestParams, name: string): number | null | Re
   return n;
 }
 
-/** Reads ccpid + package_templateid. A new package (ccpid null) requires package_templateid. */
+/**
+ * Caller-chosen name → flat storage name, or null if nothing usable remains.
+ *   1. trim; drop ONE trailing extension (".pdf", ".docx", … = "." + 1–5 letters/digits)
+ *   2. accented letters → plain letters (é → e)
+ *   3. whitespace runs → "-"
+ *   4. keep only A–Z a–z 0–9 _ -   (removes "/", ".", and everything else)
+ *   5. collapse "--", trim - and _ at both ends, cap at PACKAGE_FILENAME_MAX
+ *   6. append ".pdf"
+ * "Smith  Offer / Review.v2.PDF" → "Smith-Offer-Reviewv2.pdf"
+ */
+export function cleanPackageFilename(raw: string): string | null {
+  let s = String(raw ?? "").trim();
+  s = s.replace(/\.[A-Za-z0-9]{1,5}$/, "");
+  s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  s = s.replace(/\s+/g, "-");
+  s = s.replace(/[^A-Za-z0-9_-]/g, "");
+  s = s.replace(/-{2,}/g, "-").replace(/^[-_]+|[-_]+$/g, "");
+  s = s.slice(0, PACKAGE_FILENAME_MAX).replace(/[-_]+$/, "");
+  return s ? `${s}.pdf` : null;
+}
+
+/**
+ * Reads ccpid + package_templateid + packageFilename. A new package (ccpid null) requires package_templateid.
+ * packageFilename: NEW → cleaned (400 PACKAGE_FILENAME_INVALID if unusable; null/"" = auto name);
+ *                  REFRESH → not validated, recorded as ignoredFilename.
+ */
 export function readCcpPackageRequest(params: RequestParams): CcpPackageRequest | Response {
   const ccpId = readOptionalId(params, CCP_ID_PARAM);
   if (ccpId instanceof Response) return ccpId;
@@ -1179,7 +1291,30 @@ export function readCcpPackageRequest(params: RequestParams): CcpPackageRequest 
         `pass ${CCP_ID_PARAM} to refresh an existing package`,
     );
   }
-  return { ccpId, templateId };
+
+  const rawName = params.get(CCP_FILENAME_PARAM);
+  const named = rawName != null && !(typeof rawName === "string" && !rawName.trim());
+
+  if (ccpId != null) {
+    return { ccpId, templateId, filename: null, ignoredFilename: named ? String(rawName) : null };
+  }
+  if (!named) return { ccpId, templateId, filename: null, ignoredFilename: null };
+
+  if (typeof rawName !== "string") {
+    return codedErrorResponse(
+      400, `${CCP_FILENAME_PARAM} must be a string or null`, ReportErrorCode.PACKAGE_FILENAME_INVALID,
+    );
+  }
+  const filename = cleanPackageFilename(rawName);
+  if (!filename) {
+    return codedErrorResponse(
+      400,
+      `${CCP_FILENAME_PARAM} "${rawName}" has no usable characters (letters, digits, "-" or "_")`,
+      ReportErrorCode.PACKAGE_FILENAME_INVALID,
+      { packageFilename: rawName },
+    );
+  }
+  return { ccpId, templateId, filename, ignoredFilename: null };
 }
 
 async function selectCcp(sb: SupabaseClient, id: number, cols: string): Promise<Row | null> {
@@ -1188,38 +1323,77 @@ async function selectCcp(sb: SupabaseClient, id: number, cols: string): Promise<
   return data ?? null;
 }
 
+/** The package row to refresh. Throws ReportError 404 (not found) or 409 (not a package). */
+export async function loadCcpPackage(sb: SupabaseClient, ccpId: number): Promise<CcpPackage> {
+  const r = await selectCcp(sb, ccpId, CCP_PACKAGE_COLUMNS);
+  if (!r) throw new ReportError(404, `CCP package ${ccpId} not found`);
+  if (r.type !== CCPType.CCP_TYPE_PACKAGE) {
+    throw new ReportError(
+      409,
+      `CCP ${ccpId} is of type "${r.type}", not "${CCPType.CCP_TYPE_PACKAGE}"; only packages can be refreshed`,
+    );
+  }
+  return {
+    id: Number(r.id),
+    name: String(r.name ?? ""),
+    teamId: num(r.team_id),
+    templateId: num(r.package_templateid),
+    reportType: num(r.report_type),
+    offerId: num(r.offer_id),
+    propertyAddress: str(r.property_address),
+    preparedFor: str(r.prepared_for),
+    urlSignedPackage: str(r.url_signed_package),
+    packageFilename: str(r.package_filename),
+  };
+}
+
+/** true if OFFERS has this id. Throws Error on a query failure. */
+export async function offerExists(sb: SupabaseClient, offerId: number): Promise<boolean> {
+  const { data, error } = await sb.from("OFFERS").select("id").eq("id", offerId).maybeSingle();
+  if (error) throw new Error(`Offer ${offerId} lookup failed: ${error.message}`);
+  return !!data;
+}
+
+/** 409 PACKAGE_FILENAME_EXISTS – never names the bucket. */
+function filenameExistsError(name: string): ReportError {
+  return new ReportError(
+    409,
+    `A report named "${name}" already exists. Choose a different name.`,
+    { packageFilename: name },
+    ReportErrorCode.PACKAGE_FILENAME_EXISTS,
+  );
+}
+
+/** Early (non-authoritative) check that a flat object name exists in the bucket. false on lookup failure. */
+async function packageNameTaken(sb: SupabaseClient, bucket: string, name: string): Promise<boolean> {
+  try {
+    const { data, error } = await sb.storage.from(bucket).list("", { search: name, limit: 100 });
+    if (error) {
+      console.warn(`package name check for "${name}" failed (upload will still enforce it):`, error.message);
+      return false;
+    }
+    return ((data as Row[]) ?? []).some((f) => f?.name === name);
+  } catch (e) {
+    console.warn(`package name check for "${name}" failed (upload will still enforce it):`, e);
+    return false;
+  }
+}
+
 /**
- * Validates the request BEFORE rendering. Throws ReportError:
+ * Validates the request BEFORE rendering and decides the storage name. Throws ReportError:
  *   404 package / template not found
  *   409 ccpid is not a package · package has no template (pass one) · id is not a template ·
  *       property has no team · template of another team (and not shared) ·
- *       package of another team / address / subject
+ *       package of another team / address / report / offer · PACKAGE_FILENAME_EXISTS
  *   422 the template is for a different report (no reportBlockName block)
  */
 export async function resolveCcpPackage(
   sb: SupabaseClient, req: CcpPackageRequest, o: ResolveCcpPackageOptions,
 ): Promise<ResolvedCcpPackage> {
-  // ---- Existing package (refresh) ----
+  // ---- Existing package (refresh): preloaded by the caller, else loaded here ----
   let existing: CcpPackage | null = null;
   if (req.ccpId != null) {
-    const r = await selectCcp(sb, req.ccpId, CCP_PACKAGE_COLUMNS);
-    if (!r) throw new ReportError(404, `CCP package ${req.ccpId} not found`);
-    if (r.type !== CCPType.CCP_TYPE_PACKAGE) {
-      throw new ReportError(
-        409,
-        `CCP ${req.ccpId} is of type "${r.type}", not "${CCPType.CCP_TYPE_PACKAGE}"; only packages can be refreshed`,
-      );
-    }
-    existing = {
-      id: Number(r.id),
-      name: String(r.name ?? ""),
-      teamId: num(r.team_id),
-      templateId: num(r.package_templateid),
-      propertyAddress: str(r.property_address),
-      preparedFor: str(r.prepared_for),
-      urlSignedPackage: str(r.url_signed_package),
-      packageFilename: str(r.package_filename),
-    };
+    existing = o.existing && o.existing.id === req.ccpId ? o.existing : await loadCcpPackage(sb, req.ccpId);
   }
 
   // ---- Template (explicit, else the package's own) ----
@@ -1271,7 +1445,7 @@ export async function resolveCcpPackage(
     );
   }
 
-  // ---- Refresh guards: same team (the property's), same property, same report subject ----
+  // ---- Refresh guards: same team (the property's), same property, same report + subject ----
   if (existing) {
     if (existing.teamId != null && existing.teamId !== o.teamId) {
       throw new ReportError(
@@ -1285,11 +1459,29 @@ export async function resolveCcpPackage(
         `CCP package ${existing.id} is for "${existing.propertyAddress}", not "${o.propertyAddress}"`,
       );
     }
-    if (o.filenamePrefix && existing.packageFilename && !existing.packageFilename.startsWith(o.filenamePrefix)) {
+    const storedType = existing.reportType != null && existing.reportType > 0 ? existing.reportType : null;
+    if (storedType != null) {
+      if (storedType !== o.reportType) {
+        throw new ReportError(
+          409,
+          `CCP package ${existing.id} was produced by a different report (report_type ${storedType}, ` +
+            `expected ${o.reportType})`,
+        );
+      }
+    } else if (
+      o.filenamePrefix && existing.packageFilename && !existing.packageFilename.startsWith(o.filenamePrefix)
+    ) {
+      // Legacy row without report_type: fall back to the file-name check
       throw new ReportError(
         409,
         `CCP package ${existing.id} ("${existing.packageFilename}") was not produced by this report for this ` +
           `subject (expected a file starting "${o.filenamePrefix}")`,
+      );
+    }
+    if (o.offerId != null && existing.offerId != null && existing.offerId !== o.offerId) {
+      throw new ReportError(
+        409,
+        `CCP package ${existing.id} is for offer ${existing.offerId}, not offer ${o.offerId}`,
       );
     }
     if (existing.templateId != null && existing.templateId !== template.id) {
@@ -1297,7 +1489,31 @@ export async function resolveCcpPackage(
     }
   }
 
-  return { template, packageTeamId: o.teamId, existing };
+  // ---- Storage name ----
+  let storagePath: string;
+  let filenameSource: FilenameSource;
+  if (existing) {
+    storagePath = existing.packageFilename ?? o.defaultFilename;
+    filenameSource = existing.packageFilename ? "inherited" : "default";
+    if (req.ignoredFilename != null) {
+      console.log(
+        `CCP package ${existing.id}: ${CCP_FILENAME_PARAM} "${req.ignoredFilename}" ignored on refresh; ` +
+          `keeping "${storagePath}"`,
+      );
+    }
+  } else if (req.filename) {
+    storagePath = req.filename;
+    filenameSource = "request";
+    if (await packageNameTaken(sb, o.bucket, storagePath)) throw filenameExistsError(storagePath);
+  } else {
+    storagePath = o.defaultFilename;
+    filenameSource = "default";
+  }
+  const customFilename = o.filenamePrefix
+    ? !storagePath.startsWith(o.filenamePrefix)
+    : filenameSource === "request";
+
+  return { template, packageTeamId: o.teamId, existing, storagePath, filenameSource, customFilename };
 }
 
 /** Insert (ccpId null) or update the package row. Returns the row id. Throws Error on failure. */
@@ -1319,7 +1535,29 @@ async function saveCcpRow(sb: SupabaseClient, ccpId: number | null, row: Record<
   return ccpId;
 }
 
-/** Deletes the refreshed package's previous PDF (only from `bucket`). Never throws. */
+/** Storage "already exists" (upload without upsert). */
+function isAlreadyExists(err: unknown): boolean {
+  const e = err as { statusCode?: string | number; status?: number; message?: string } | null;
+  const code = String(e?.statusCode ?? e?.status ?? "");
+  return code === "409" || /already exists|duplicate/i.test(e?.message ?? "");
+}
+
+/** Best-effort delete (frees a caller-chosen name after a failed create). Never throws. */
+async function removeQuietly(sb: SupabaseClient, bucket: string, path: string): Promise<boolean> {
+  try {
+    const { error } = await sb.storage.from(bucket).remove([path]);
+    if (error) {
+      console.warn(`could not remove ${bucket}/${path}:`, error.message);
+      return false;
+    }
+    return true;
+  } catch (e) {
+    console.warn(`could not remove ${bucket}/${path}:`, e);
+    return false;
+  }
+}
+
+/** Deletes the refreshed package's previous PDF if it had a DIFFERENT name (only from `bucket`). Never throws. */
 async function removeSupersededPackage(
   sb: SupabaseClient, old: CcpPackage, bucket: string, newPath: string,
 ): Promise<string | null> {
@@ -1350,10 +1588,12 @@ async function removeSupersededPackage(
 }
 
 /**
- * Stores + signs the PDF, inserts/updates the CCP package row (incl. report_type; team = the property's),
- * and (refresh) deletes the superseded PDF.
+ * Stores + signs the PDF at pkg.storagePath (NEW: never overwrites; REFRESH: overwrites in place),
+ * inserts/updates the CCP package row (incl. report_type, offer_id; team = the property's).
  * Throws Error (before anything is stored) if o.reportType is not a report value.
- * Throws ReportError(500) on upload/sign/save failure; a save failure's detail includes signedUrl + storagePath.
+ * Throws ReportError 409 PACKAGE_FILENAME_EXISTS if a caller-chosen name was taken meanwhile.
+ * Throws ReportError(500) on upload/sign/save failure. A failed NEW package with a caller-chosen name has its
+ * object removed (so the name can be retried); otherwise a save failure's detail includes signedUrl + storagePath.
  */
 export async function publishCcpPackage(
   sb: SupabaseClient, pdf: Uint8Array, pkg: ResolvedCcpPackage, o: PublishCcpPackageOptions,
@@ -1365,20 +1605,40 @@ export async function publishCcpPackage(
     );
   }
 
-  const stored = await storeAndSign(sb, o.bucket, o.storagePath, pdf, {
-    ttlSeconds: o.signedUrlTtlSeconds ?? FIFTY_YEARS_SECONDS,
+  const path = pkg.storagePath;
+  const isRefresh = pkg.existing != null;
+  const freeNameOnFailure = !isRefresh && pkg.filenameSource === "request";
+  const ttl = o.signedUrlTtlSeconds ?? FIFTY_YEARS_SECONDS;
+
+  // ---- Upload (refresh overwrites; new never does) ----
+  const { error: upErr } = await sb.storage.from(o.bucket).upload(path, pdf, {
+    contentType: "application/pdf",
+    upsert: isRefresh,
+    cacheControl: String(PACKAGE_CACHE_SECONDS),
   });
-  if (!stored.ok) {
-    throw new ReportError(
-      500,
-      stored.stage === "upload"
-        ? `Upload to bucket "${o.bucket}" failed`
-        : "PDF stored, but creating a signed URL failed",
-      { message: stored.message, storagePath: o.storagePath },
-    );
+  if (upErr) {
+    if (!isRefresh && isAlreadyExists(upErr)) {
+      if (pkg.filenameSource === "request") throw filenameExistsError(path);
+      throw new ReportError(500, "Upload failed: the generated file name already exists", { storagePath: path });
+    }
+    throw new ReportError(500, `Upload to bucket "${o.bucket}" failed`, { message: upErr.message, storagePath: path });
   }
 
-  const row = {
+  // ---- Sign ----
+  const { data: signed, error: signErr } = await sb.storage.from(o.bucket).createSignedUrl(path, ttl);
+  if (signErr || !signed?.signedUrl) {
+    const removed = freeNameOnFailure ? await removeQuietly(sb, o.bucket, path) : false;
+    throw new ReportError(500, "PDF stored, but creating a signed URL failed", {
+      message: signErr?.message ?? "no signed URL returned",
+      storagePath: path,
+      ...(freeNameOnFailure ? { removed } : {}),
+    });
+  }
+  const signedUrl = signed.signedUrl;
+  const signedUrlExpiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+
+  // ---- CCP row ----
+  const row: Record<string, unknown> = {
     name: pkg.template.name,
     type: CCPType.CCP_TYPE_PACKAGE,
     team_id: pkg.packageTeamId,
@@ -1386,36 +1646,38 @@ export async function publishCcpPackage(
     report_type: o.reportType,
     property_address: o.propertyAddress,
     prepared_for: o.preparedFor,
-    url_signed_package: stored.signedUrl,
-    package_filename: o.storagePath,
+    url_signed_package: signedUrl,
+    package_filename: path,
+    ...(o.offerId != null ? { offer_id: o.offerId } : {}),
   };
 
   let ccpId: number;
   try {
     ccpId = await saveCcpRow(sb, pkg.existing?.id ?? null, row);
   } catch (e) {
+    const removed = freeNameOnFailure ? await removeQuietly(sb, o.bucket, path) : false;
     throw new ReportError(500, "PDF stored, but saving the CCP package record failed", {
       message: e instanceof Error ? e.message : String(e),
       ccpid: pkg.existing?.id ?? null,
       reportType: o.reportType,
       bucket: o.bucket,
-      storagePath: o.storagePath,
-      signedUrl: stored.signedUrl,
+      storagePath: path,
+      ...(freeNameOnFailure ? { removed } : { signedUrl }),
     });
   }
 
-  const replacedObject = pkg.existing
-    ? await removeSupersededPackage(sb, pkg.existing, o.bucket, o.storagePath)
-    : null;
+  // Legacy rows with no stored name got a new name → remove their old object
+  const replacedObject = pkg.existing ? await removeSupersededPackage(sb, pkg.existing, o.bucket, path) : null;
 
   return {
     ccpId,
-    action: pkg.existing ? "refreshed" : "created",
+    action: isRefresh ? "refreshed" : "created",
     reportType: o.reportType,
     bucket: o.bucket,
-    storagePath: o.storagePath,
-    signedUrl: stored.signedUrl,
-    signedUrlExpiresAt: stored.expiresAt,
+    storagePath: path,
+    signedUrl,
+    signedUrlExpiresAt,
+    overwritten: isRefresh && pkg.filenameSource === "inherited",
     replacedObject,
   };
 }

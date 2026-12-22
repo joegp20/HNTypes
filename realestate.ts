@@ -7,7 +7,7 @@
  *
  * Usage (function deno.json):
  *   "pdfReport":  "https://raw.githubusercontent.com/joegp20/HNTypes/main/pdfReport.ts"
- *   "realestate": "https://raw.githubusercontent.com/joegp20/HNTypes/main/realestate.ts?v=1.7.0"
+ *   "realestate": "https://raw.githubusercontent.com/joegp20/HNTypes/main/realestate.ts?v=1.8.0"
  *   "@supabase/supabase-js": "jsr:@supabase/supabase-js@2"
  * This file imports ./pdfReport.ts and ./hntypes.ts relatively → same commit, no extra import-map entries.
  * Bump the "?v=" query on every realestate release so deploys never reuse a cached older copy.
@@ -21,7 +21,8 @@
  *   §4 Sections               propertyCardLines, drawPropertyCard, drawTermsGrid, drawChecklist
  *   §5 Contract analysis      parseContractAnalysis, findingCountLine, drawContractAnalysis
  *   §6 Offer asks             splitBuyerAsks (OFFERS.buyer_asks → contingencies + buyer asks, full text)
- *   §7 Request helpers        readReportForRequest, effectiveReportFor ("Prepared For" incl. refresh reuse)
+ *   §7 Request helpers        readReportForRequest, effectiveReportFor ("Prepared For" incl. refresh reuse),
+ *                             cleanReportTitle, fitTitleLine (custom report title)
  *   §8 CCP packages           readCcpPackageRequest, loadCcpPackage, resolveCcpPackage, publishCcpPackage,
  *                             cleanPackageFilename, offerExists
  *                             (every generated report = one CCP row of type 'package';
@@ -40,6 +41,15 @@
  *                               SHARED: usable by every team. Same secret as get_ccps_byteam/_byagentid.
  *
  * Changes
+ *   1.8.0  Custom report title (CCP.report_title) from the caller's RAW packageFilename text.
+ *          §7 cleanReportTitle: trim the ends; keep printable ASCII (0x20–0x7E) only – tabs, newlines,
+ *          accented letters and emoji are dropped; internal spaces are NOT collapsed; longer than
+ *          REPORT_TITLE_MAX (120) → cut to 117 + "..."; null when nothing is left.
+ *          fitTitleLine: one line, cut with "..." to fit a width (cover title, header band).
+ *          §8 CcpPackageRequest.title (NEW packages only); CcpPackage.reportTitle; ResolvedCcpPackage.reportTitle
+ *          + reportTitleSource ("request" | "inherited" | "default"). A refresh always keeps the stored title
+ *          (a packageFilename passed on refresh is ignored, as before). publishCcpPackage writes
+ *          CCP.report_title. Requires column CCP.report_title (migration M-R2).
  *   1.7.0  §8 Caller-chosen file name + in-place refresh + pinned subject.
  *          - Request "packageFilename" (NEW packages only): cleaned by cleanPackageFilename (extension dropped,
  *            spaces → "-", only A–Z a–z 0–9 _ - kept, ≤ 100 chars, ".pdf" forced). Empty after cleanup →
@@ -90,14 +100,14 @@ import {
   drawAligned, drawImageCover, drawRoundedRect, embedImage, errorResponse, fetchImage, type Field,
   FIFTY_YEARS_SECONDS, type Flow, type Fonts, humanize, type ImageAsset, loadAsset, PAGE, parseBackgroundLayer,
   parseStorageUrl, type PDFDocument, type PDFFont, type PDFPage, refFromBucketLocation, type RequestParams,
-  type Seg, type Severity, severityColor, sizeToFit, type StorageRef, usd, wrapText,
+  sanitize, type Seg, type Severity, severityColor, sizeToFit, type StorageRef, usd, wrapText,
 } from "./pdfReport.ts";
 import { CCPReportType, CCPType } from "./hntypes.ts";
 
 // Re-export so report functions can `import { CCPReportType } from "realestate"` (no extra import-map entry)
 export { CCPReportType };
 
-export const REALESTATE_VERSION = "1.7.0";
+export const REALESTATE_VERSION = "1.8.0";
 
 // ---- small helpers -----------------------------------------------------------------
 // deno-lint-ignore no-explicit-any
@@ -1039,11 +1049,14 @@ export function splitBuyerAsks(raw: unknown, o: { hiddenKeys?: string[] } = {}):
 }
 
 // =====================================================================================
-// §7 Request helpers — "Prepared For" (reportFor / ReportFor, body or query)
-//   omitted  (null / missing)     → NEW: the report's default · REFRESH: reuse the package's previous
-//                                   CCP.prepared_for (whatever printed last, custom or default)
-//   reset    ("" / whitespace)    → the report's CURRENT default (new or refresh)
-//   custom   (text, ≤ maxLength)  → that text
+// §7 Request helpers
+//   "Prepared For" (reportFor / ReportFor, body or query)
+//     omitted  (null / missing)     → NEW: the report's default · REFRESH: reuse the package's previous
+//                                     CCP.prepared_for (whatever printed last, custom or default)
+//     reset    ("" / whitespace)    → the report's CURRENT default (new or refresh)
+//     custom   (text, ≤ maxLength)  → that text
+//   Custom report title (CCP.report_title) — from the caller's raw packageFilename text (§8):
+//     cleanReportTitle → stored text; fitTitleLine → one drawn line cut with "..."
 // =====================================================================================
 export type ReportForRequest =
   | { kind: "omitted" }
@@ -1086,6 +1099,37 @@ export function effectiveReportFor(
   return { reportFor: null, source: "default" };
 }
 
+/** Max stored length of a custom report title (CCP.report_title; matches ccp_report_title_package_chk). */
+export const REPORT_TITLE_MAX = 120;
+
+/** Truncation marker for titles (plain ASCII dots, so the cut is visible). */
+const TITLE_CUT = "...";
+
+/**
+ * Caller's raw text → stored report title, or null if nothing printable remains.
+ *   1. trim the ends
+ *   2. keep printable ASCII only (0x20–0x7E: letters, digits, space, keyboard punctuation);
+ *      tabs, newlines, accented letters, emoji, … are DROPPED (not replaced)
+ *   3. trim the ends again (dropping can expose spaces); internal spaces are NOT collapsed
+ *   4. longer than REPORT_TITLE_MAX → cut to REPORT_TITLE_MAX - 3 and append "..."
+ * "  Smith Offers (v2) & Review.docx " → "Smith Offers (v2) & Review.docx"
+ */
+export function cleanReportTitle(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  let s = raw.trim().replace(/[^\x20-\x7E]/g, "").trim();
+  if (s.length > REPORT_TITLE_MAX) s = s.slice(0, REPORT_TITLE_MAX - TITLE_CUT.length).trimEnd() + TITLE_CUT;
+  return s || null;
+}
+
+/** One line no wider than maxW at `size`; cut with "..." when it doesn't fit. */
+export function fitTitleLine(text: string, font: PDFFont, size: number, maxW: number): string {
+  const t = sanitize(text).replace(/\n/g, " ");
+  if (font.widthOfTextAtSize(t, size) <= maxW) return t;
+  let s = t;
+  while (s.length > 0 && font.widthOfTextAtSize(s.trimEnd() + TITLE_CUT, size) > maxW) s = s.slice(0, -1);
+  return s.trimEnd() + TITLE_CUT;
+}
+
 // =====================================================================================
 // §8 CCP packages — every generated report is recorded as ONE CCP row of type 'package'
 //   CCP holds templates (type 'template') and packages (type 'package'). A package row stores:
@@ -1094,14 +1138,18 @@ export function effectiveReportFor(
 //     package_templateid      ← the template's CCP.id (NULL on template rows)
 //     report_type             ← which report produced it (CCPReportType, passed by the report function)
 //     offer_id                ← the offer the report is about (Offer Contract Analysis only; pinned at create)
+//     report_title            ← custom title (caller's raw packageFilename text, cleanReportTitle; pinned at
+//                               create; NULL = the report's default title)
 //     prepared_for            ← the "Prepared For" text the cover printed (reused by a refresh, §7)
 //     property_address, url_signed_package, package_filename (storage object name, flat)
 //   Usable templates: the property team's own + SHARED ones (team_id = SHARED_CCPTEMPLATE_TEAM_ID).
 //   Request: ccpid null/missing = NEW package (package_templateid required; packageFilename optional);
 //            ccpid set          = REFRESH that package (package_templateid optional: default = the package's own;
-//                                 packageFilename ignored – the package keeps its name).
+//                                 packageFilename ignored – the package keeps its name and title).
 //   File name: NEW → cleanPackageFilename(packageFilename) else the report's auto name;
 //              REFRESH → the package's existing package_filename, overwritten in place.
+//   Title:     NEW → cleanReportTitle(packageFilename) else null (default title);
+//              REFRESH → the package's stored report_title.
 //   Flow: readCcpPackageRequest → [loadCcpPackage] → resolveCcpPackage (validate BEFORE rendering) →
 //         effectiveReportFor → render → publishCcpPackage (store + sign → insert/update row).
 // =====================================================================================
@@ -1136,6 +1184,8 @@ export interface CcpPackageRequest {
   templateId: number | null;
   /** NEW packages only: the cleaned caller-chosen storage name ("Name.pdf"); null = auto-generated. */
   filename: string | null;
+  /** NEW packages only: custom report title from the RAW packageFilename text (cleanReportTitle); null = none. */
+  title: string | null;
   /** REFRESH only: a packageFilename that was passed and is ignored (for the log); null if none. */
   ignoredFilename: string | null;
 }
@@ -1158,6 +1208,8 @@ export interface CcpPackage {
   reportType: number | null;
   /** CCP.offer_id – the offer an Offer Contract Analysis package was created for (null otherwise). */
   offerId: number | null;
+  /** CCP.report_title – the custom title set at create (null = the report's default title). */
+  reportTitle: string | null;
   propertyAddress: string | null;
   /** What the cover printed last time (trimmed; null if empty). Reused by §7 effectiveReportFor. */
   preparedFor: string | null;
@@ -1167,6 +1219,9 @@ export interface CcpPackage {
 
 /** Where the storage name came from: caller (new), the package being refreshed, or the auto name. */
 export type FilenameSource = "request" | "inherited" | "default";
+
+/** Where the report title came from: caller (new), the package being refreshed, or none (default title). */
+export type ReportTitleSource = "request" | "inherited" | "default";
 
 export interface ResolvedCcpPackage {
   template: CcpTemplate;
@@ -1179,6 +1234,9 @@ export interface ResolvedCcpPackage {
   filenameSource: FilenameSource;
   /** true when storagePath is a caller-chosen name (new or inherited) rather than the report's auto name. */
   customFilename: boolean;
+  /** Custom title to print (→ CCP.report_title); null = the report's default title. */
+  reportTitle: string | null;
+  reportTitleSource: ReportTitleSource;
 }
 
 export interface ResolveCcpPackageOptions {
@@ -1235,8 +1293,8 @@ export interface PublishedCcpPackage {
 
 const CCP_TEMPLATE_COLUMNS = "id, name, type, team_id";
 const CCP_PACKAGE_COLUMNS =
-  "id, name, type, team_id, package_templateid, report_type, offer_id, property_address, prepared_for, " +
-  "url_signed_package, package_filename";
+  "id, name, type, team_id, package_templateid, report_type, offer_id, report_title, property_address, " +
+  "prepared_for, url_signed_package, package_filename";
 
 /** True when v is a CCPReportType member that identifies a report (> 0; 0 = not a report). */
 function isPackageReportType(v: unknown): v is CCPReportType {
@@ -1276,8 +1334,9 @@ export function cleanPackageFilename(raw: string): string | null {
 
 /**
  * Reads ccpid + package_templateid + packageFilename. A new package (ccpid null) requires package_templateid.
- * packageFilename: NEW → cleaned (400 PACKAGE_FILENAME_INVALID if unusable; null/"" = auto name);
- *                  REFRESH → not validated, recorded as ignoredFilename.
+ * packageFilename: NEW → cleaned file name (400 PACKAGE_FILENAME_INVALID if unusable; null/"" = auto name)
+ *                        + custom title from the same RAW text (cleanReportTitle);
+ *                  REFRESH → not validated, recorded as ignoredFilename (name and title stay as stored).
  */
 export function readCcpPackageRequest(params: RequestParams): CcpPackageRequest | Response {
   const ccpId = readOptionalId(params, CCP_ID_PARAM);
@@ -1296,9 +1355,9 @@ export function readCcpPackageRequest(params: RequestParams): CcpPackageRequest 
   const named = rawName != null && !(typeof rawName === "string" && !rawName.trim());
 
   if (ccpId != null) {
-    return { ccpId, templateId, filename: null, ignoredFilename: named ? String(rawName) : null };
+    return { ccpId, templateId, filename: null, title: null, ignoredFilename: named ? String(rawName) : null };
   }
-  if (!named) return { ccpId, templateId, filename: null, ignoredFilename: null };
+  if (!named) return { ccpId, templateId, filename: null, title: null, ignoredFilename: null };
 
   if (typeof rawName !== "string") {
     return codedErrorResponse(
@@ -1314,7 +1373,7 @@ export function readCcpPackageRequest(params: RequestParams): CcpPackageRequest 
       { packageFilename: rawName },
     );
   }
-  return { ccpId, templateId, filename, ignoredFilename: null };
+  return { ccpId, templateId, filename, title: cleanReportTitle(rawName), ignoredFilename: null };
 }
 
 async function selectCcp(sb: SupabaseClient, id: number, cols: string): Promise<Row | null> {
@@ -1340,6 +1399,7 @@ export async function loadCcpPackage(sb: SupabaseClient, ccpId: number): Promise
     templateId: num(r.package_templateid),
     reportType: num(r.report_type),
     offerId: num(r.offer_id),
+    reportTitle: str(r.report_title),
     propertyAddress: str(r.property_address),
     preparedFor: str(r.prepared_for),
     urlSignedPackage: str(r.url_signed_package),
@@ -1380,7 +1440,7 @@ async function packageNameTaken(sb: SupabaseClient, bucket: string, name: string
 }
 
 /**
- * Validates the request BEFORE rendering and decides the storage name. Throws ReportError:
+ * Validates the request BEFORE rendering and decides the storage name and title. Throws ReportError:
  *   404 package / template not found
  *   409 ccpid is not a package · package has no template (pass one) · id is not a template ·
  *       property has no team · template of another team (and not shared) ·
@@ -1489,31 +1549,42 @@ export async function resolveCcpPackage(
     }
   }
 
-  // ---- Storage name ----
+  // ---- Storage name + title ----
   let storagePath: string;
   let filenameSource: FilenameSource;
+  let reportTitle: string | null;
+  let reportTitleSource: ReportTitleSource;
   if (existing) {
     storagePath = existing.packageFilename ?? o.defaultFilename;
     filenameSource = existing.packageFilename ? "inherited" : "default";
+    reportTitle = existing.reportTitle;
+    reportTitleSource = reportTitle ? "inherited" : "default";
     if (req.ignoredFilename != null) {
       console.log(
         `CCP package ${existing.id}: ${CCP_FILENAME_PARAM} "${req.ignoredFilename}" ignored on refresh; ` +
-          `keeping "${storagePath}"`,
+          `keeping "${storagePath}" and title ${reportTitle ? `"${reportTitle}"` : "(default)"}`,
       );
     }
   } else if (req.filename) {
     storagePath = req.filename;
     filenameSource = "request";
+    reportTitle = req.title;
+    reportTitleSource = reportTitle ? "request" : "default";
     if (await packageNameTaken(sb, o.bucket, storagePath)) throw filenameExistsError(storagePath);
   } else {
     storagePath = o.defaultFilename;
     filenameSource = "default";
+    reportTitle = null;
+    reportTitleSource = "default";
   }
   const customFilename = o.filenamePrefix
     ? !storagePath.startsWith(o.filenamePrefix)
     : filenameSource === "request";
 
-  return { template, packageTeamId: o.teamId, existing, storagePath, filenameSource, customFilename };
+  return {
+    template, packageTeamId: o.teamId, existing, storagePath, filenameSource, customFilename,
+    reportTitle, reportTitleSource,
+  };
 }
 
 /** Insert (ccpId null) or update the package row. Returns the row id. Throws Error on failure. */
@@ -1589,7 +1660,7 @@ async function removeSupersededPackage(
 
 /**
  * Stores + signs the PDF at pkg.storagePath (NEW: never overwrites; REFRESH: overwrites in place),
- * inserts/updates the CCP package row (incl. report_type, offer_id; team = the property's).
+ * inserts/updates the CCP package row (incl. report_type, report_title, offer_id; team = the property's).
  * Throws Error (before anything is stored) if o.reportType is not a report value.
  * Throws ReportError 409 PACKAGE_FILENAME_EXISTS if a caller-chosen name was taken meanwhile.
  * Throws ReportError(500) on upload/sign/save failure. A failed NEW package with a caller-chosen name has its
@@ -1644,6 +1715,7 @@ export async function publishCcpPackage(
     team_id: pkg.packageTeamId,
     package_templateid: pkg.template.id,
     report_type: o.reportType,
+    report_title: pkg.reportTitle,          // refresh: the stored title (unchanged)
     property_address: o.propertyAddress,
     prepared_for: o.preparedFor,
     url_signed_package: signedUrl,

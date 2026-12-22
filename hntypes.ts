@@ -476,8 +476,8 @@ export interface ContentBlock {
  *
  * One table holds two kinds of rows (see CCPType):
  *   'template' – a team's report design (artwork lives in CCP_CONTENT_BLOCKS).
- *                property_address, prepared_for, url_signed_package, package_filename and
- *                package_templateid are NULL.
+ *                property_address, prepared_for, url_signed_package, package_filename, package_templateid,
+ *                offer_id and report_title are NULL.
  *   'package'  – one generated report (written by the report Edge Functions via realestate §8).
  *                name and team_id are copied from the template used; package_templateid points to it.
  *
@@ -496,9 +496,18 @@ export interface CCP {
   prepared_for: string | null;
   /** Package: CCP.id of the template used (null if that template was deleted). Template: null. */
   package_templateid: number | null;
-  /** Template: 0 (CCP_TYPE_TEMPLATE_NONREPORT). Package: 1 offers comparison, 2 offer analysis
-   *  (pre-v6 packages show 0 until refreshed or backfilled). */
+  /** Package: 1 offers comparison, 2 offer analysis (every package has a value > 0).
+   *  Template: UI grouping only (branded templates may be 0; shared templates 20/21 are 1/2). The server
+   *  identifies a template's report by its cover-block name, not by this value. */
   report_type: CCPReportType;
+  /** Package (Offer Contract Analysis only): the offer the report was created for, pinned at create.
+   *  No foreign key: the offer may since have been deleted (a refresh then returns REPORT_OFFER_UNAVAILABLE).
+   *  Otherwise null. */
+  offer_id: number | null;
+  /** Package: custom report title, from the caller's packageFilename text at create (printable ASCII,
+   *  ≤ 120 chars). Printed on the cover, header band, PDF title and team email. null = the report's
+   *  default title. Template: null. */
+  report_title: string | null;
   /** Package: long-lived (50-year) signed URL of the stored PDF. Template: null. */
   url_signed_package: string | null;
   /** Package: storage object name in the finished-packages bucket. Template: null. */

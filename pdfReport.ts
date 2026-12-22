@@ -16,7 +16,7 @@
  *   §0  Re-exports (pdf-lib)
  *   §1  Theme        PAGE, CONTENT_W, C
  *   §2  Format       usd, fmtDate, fmtDateTime, signedPct, fmtDays
- *   §3  Draw         fonts, sanitize/fit/wrap/align, shapes, stars, links, radar
+ *   §3  Draw         fonts, sanitize/fit/wrap/fitLines/align, shapes, stars, links, radar
  *   §4  Rich text    Seg, wrapRich, drawSegs
  *   §5  Chrome       BAND_H, BOTTOM, CONTENT_TOP, PAGE_AVAIL, drawBand, addRunningPage (+background), drawFooters
  *   §6  JSON doc     createJsonDoc, humanize, Block types
@@ -33,6 +33,10 @@
  *   - Date-only values format in UTC; timestamps in a display time zone (default America/New_York).
  *
  * Changes
+ *   1.4.0  CoverBlock { size?, maxLines? } — per-line overrides of the style's font size and line cap
+ *          (default = the style's values; unchanged behavior when omitted).
+ *          fitLines(text, font, size, maxW, maxLines, ellipsis = "...") — fits text into ≤ maxLines
+ *          word-wrapped lines (same wrapping as wrapText); a cut last line ends with the ellipsis.
  *   1.3.0  drawRadar({ showValues }) — false draws axis labels without the numeric values
  *          (default true = unchanged). Label block re-centers for one line.
  *   1.2.0  Watermark overlays: drawOverlay (final pass, Multiply blend), BackgroundLayer type,
@@ -49,7 +53,7 @@ import {
 import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { safeUrlFetch, streamToBuffer, ultrasafeBase64Encode } from "./pdfUtils.ts";
 
-export const PDF_REPORT_VERSION = "1.3.0";
+export const PDF_REPORT_VERSION = "1.4.0";
 
 // =====================================================================================
 // §0 Re-exports — callers import pdf-lib from here (single pdf-lib instance/types)
@@ -191,6 +195,25 @@ export function wrapText(text: string, font: PDFFont, size: number, maxW: number
     return kept;
   }
   return out;
+}
+
+/**
+ * Fits text into at most maxLines word-wrapped lines (same wrapping as wrapText). If it doesn't fit, the
+ * last kept line is cut and ends with `ellipsis` (default ASCII "..."). Returns ONE string (the lines joined
+ * by a space) that wrapText re-wraps the same way at this font/size/width – e.g. a cover block whose
+ * maxLines equals this maxLines. Whitespace runs become single spaces.
+ */
+export function fitLines(
+  text: string, font: PDFFont, size: number, maxW: number, maxLines: number, ellipsis = "...",
+): string {
+  const lines = wrapText(text, font, size, maxW);
+  const cap = Math.max(1, Math.floor(maxLines));
+  if (lines.length <= cap) return lines.join(" ");
+  const kept = lines.slice(0, cap);
+  let last = kept[cap - 1];
+  while (last.length > 0 && font.widthOfTextAtSize(last.trimEnd() + ellipsis, size) > maxW) last = last.slice(0, -1);
+  kept[cap - 1] = last.trimEnd() + ellipsis;
+  return kept.join(" ");
 }
 
 /** Single line, truncated with an ellipsis to fit w, aligned within [x, x+w]. Returns drawn width. */
@@ -973,7 +996,17 @@ export async function drawPageBackground(doc: PDFDocument, page: PDFPage, bg: As
 }
 
 export type CoverStyle = "title" | "label" | "value" | "sub" | "small";
-export interface CoverBlock { text: string; style: CoverStyle }
+
+/** One cover line. size / maxLines override the style's font size and line cap (default: the style's). */
+export interface CoverBlock {
+  text: string;
+  style: CoverStyle;
+  /** Font size in points at full scale (the cover may still shrink everything to fit the box). */
+  size?: number;
+  /** Max wrapped lines; extra text is cut with an ellipsis. */
+  maxLines?: number;
+}
+
 export type CoverTextColor = "ink" | "white" | "brand" | "brandDark";
 /** Points, origin = BOTTOM-LEFT of the page. */
 export interface CoverBox { x: number; y: number; w: number; h: number }
@@ -1020,8 +1053,8 @@ function coverLayout(
   blocks.forEach((b, bi) => {
     const st = COVER_STYLES[b.style] ?? COVER_STYLES.sub;
     const font = st.bold ? fonts.bold : fonts.reg;
-    const size = st.size * scale;
-    const wrapped = wrapText(b.text, font, size, width, st.maxLines);
+    const size = (b.size ?? st.size) * scale;
+    const wrapped = wrapText(b.text, font, size, width, b.maxLines ?? st.maxLines);
     wrapped.forEach((text, li) => {
       const isLastOfBlock = li === wrapped.length - 1;
       const gap = isLastOfBlock && bi < blocks.length - 1 ? st.gapAfter * scale : 0;
@@ -1054,7 +1087,7 @@ export async function drawCover(doc: PDFDocument, fonts: Fonts, o: CoverOptions)
   const primary = hasArt ? C[o.textColor ?? "ink"] : C.ink;
   const secondary = primary === C.white ? C.white : C.muted;
 
-  // 3) Fill tokens, drop lines that ended up empty
+  // 3) Fill tokens, drop lines that ended up empty (size / maxLines overrides are kept)
   const blocks = o.blocks
     .map((b) => ({ ...b, text: sanitize(fillTemplate(b.text, o.tokens)).replace(/\s+/g, " ").trim() }))
     .filter((b) => b.text.length > 0);

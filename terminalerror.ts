@@ -24,6 +24,7 @@ export const FAILURE_CODES = [
   'property_lookup_error',
   'agent_unresolved',
   'agent_not_on_team',
+  'agreement_dates_ambiguous',
   'input_invalid',
   'delta_unreadable_buyer',
   'max_attempts',
